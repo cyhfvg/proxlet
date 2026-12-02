@@ -141,7 +141,12 @@ pub async fn serve(
         Ok(target) => target,
         Err(error) => {
             crate::access::record(peer, protocol, None, "bad-request");
-            let _ = camouflage::write_proxy_status(&mut client, "400 Bad Request").await;
+            let _ = with_timeout(
+                connector.connect_timeout(),
+                "400 response",
+                camouflage::write_proxy_status(&mut client, "400 Bad Request"),
+            )
+            .await;
             return Err(error);
         }
     };
