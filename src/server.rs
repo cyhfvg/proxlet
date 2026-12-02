@@ -252,20 +252,14 @@ async fn serve_mixed(
         stream.read(&mut buffered),
     )
     .await?;
-    // Mixed mode uses the first byte only for dispatch, then replays it through
-    // PrefixStream for protocols that still need to consume it.
-    match first[0] {
-        0x05 => {
-            socks::serve(
-                Box::new(stream),
-                Some(0x05),
-                connector,
-                auth,
-                peer,
-                "socks5",
-            )
-            .await
-        }
+    if read == 0 {
+        bail!("client closed before sending a protocol byte");
+    }
+    buffered.truncate(read);
+    let kind = buffered[0];
+    let client = PrefixStream::new(buffered, stream);
+    match kind {
+        0x05 => socks::serve(Box::new(client), None, connector, auth, peer, "socks5").await,
         0x16 => {
             let tls = tls.ok_or_else(|| {
                 anyhow::anyhow!("received a TLS client connection but TLS files are not configured")
