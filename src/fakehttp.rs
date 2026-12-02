@@ -96,7 +96,12 @@ pub async fn serve(
     let request = match Request::parse(&header) {
         Ok(request) => request,
         Err(_) => {
-            camouflage::write_not_found(&mut client).await?;
+            with_timeout(
+                timeout,
+                "fakehttp response",
+                camouflage::write_not_found(&mut client),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -105,11 +110,21 @@ pub async fn serve(
     let request_frame_size = match request.max_frame_size() {
         Ok(Some(size)) => size,
         Ok(None) => {
-            camouflage::write_not_found(&mut client).await?;
+            with_timeout(
+                timeout,
+                "fakehttp response",
+                camouflage::write_not_found(&mut client),
+            )
+            .await?;
             bail!("fakehttp request is missing the {MAX_FRAME_SIZE_HEADER} header")
         }
         Err(_) => {
-            camouflage::write_not_found(&mut client).await?;
+            with_timeout(
+                timeout,
+                "fakehttp response",
+                camouflage::write_not_found(&mut client),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -117,11 +132,21 @@ pub async fn serve(
     let crypto_secret = match (wants_crypto, aes_secret) {
         (true, Some(secret)) => Some(secret),
         (true, None) => {
-            camouflage::write_not_found(&mut client).await?;
+            with_timeout(
+                timeout,
+                "fakehttp response",
+                camouflage::write_not_found(&mut client),
+            )
+            .await?;
             bail!("fakehttp client requested encryption but the listener has no AES secret")
         }
         (false, Some(_)) => {
-            camouflage::write_not_found(&mut client).await?;
+            with_timeout(
+                timeout,
+                "fakehttp response",
+                camouflage::write_not_found(&mut client),
+            )
+            .await?;
             bail!("fakehttp listener has an AES secret but the client did not request encryption")
         }
         (false, None) => None,
@@ -132,7 +157,12 @@ pub async fn serve(
         Some(_) => match request.nonce() {
             Ok(nonce) => nonce,
             Err(_) => {
-                camouflage::write_not_found(&mut client).await?;
+                with_timeout(
+                    timeout,
+                    "fakehttp response",
+                    camouflage::write_not_found(&mut client),
+                )
+                .await?;
                 return Ok(());
             }
         },
@@ -166,12 +196,22 @@ pub async fn serve(
             let authority = match open_hello(secret, &client_nonce, &hello, &aad) {
                 Ok(authority) => authority,
                 Err(_) => {
-                    camouflage::write_not_found(&mut client).await?;
+                    with_timeout(
+                        timeout,
+                        "fakehttp response",
+                        camouflage::write_not_found(&mut client),
+                    )
+                    .await?;
                     bail!("fakehttp hello frame failed authentication")
                 }
             };
             if is_replayed_nonce(&client_nonce) {
-                camouflage::write_not_found(&mut client).await?;
+                with_timeout(
+                    timeout,
+                    "fakehttp response",
+                    camouflage::write_not_found(&mut client),
+                )
+                .await?;
                 bail!("fakehttp client nonce was replayed")
             }
             parse_authority(&authority)?
