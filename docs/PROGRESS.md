@@ -68,9 +68,15 @@ Last updated: 2026-09-28
   `ECONNABORTED`, and `ENOBUFS` are logged and retried after a short backoff.
   The listener exits only when the listening socket is closed.
 - DNS lookups, TCP dials, and protocol handshakes now fail after
-  `--connect-timeout` seconds (default 10). Each resolved address gets a fresh
-  deadline, and handshake header reads use the same deadline. Established
-  tunnels and body copies are not idle-timed out.
+  `--connect-timeout` seconds (default 10). Each attempt gets its own
+  deadline. The next address starts after 250ms, or sooner when the current
+  attempt fails, so one unreachable address family does not consume the whole
+  timeout. Handshake header reads use the same deadline. Established tunnels
+  and body copies are not idle-timed out.
+- Mixed mode reads the bytes already waiting on the accepted socket and
+  replays that buffer before choosing HTTP, SOCKS5, or TLS. It does not probe
+  with a one-byte read, so the rest of the first segment is not left waiting
+  for another packet.
 
 ## Operation Notes
 

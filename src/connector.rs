@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -457,13 +458,20 @@ async fn connect_tcp(target: &Target, timeout: Duration) -> Result<TcpStream> {
         .with_context(|| format!("could not connect to {}", target.authority()))
 }
 
-/// Dial addresses one at a time, each with a fresh timeout.
+/// Delay before a second address is dialed while the first is still connecting.
+///
+/// This is the RFC 8305 "Connection Attempt Delay". It is not the
+/// `--connect-timeout` deadline. Each attempt still gets a full `timeout`.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+
+/// Dial addresses without letting one slow family block the other.
 ///
 /// # Parameters
 ///
-/// * `addrs` - Candidate socket addresses, in the order to try them.
-/// * `timeout` - Deadline for each address. A timed-out address does not
-///   consume the next address's deadline.
+/// * `addrs` - Candidate socket addresses. The first address keeps its
+///   preference; the other family is interleaved after it.
+/// * `timeout` - Deadline for each attempt, measured from when that attempt
+///   starts. A timed-out attempt does not consume the next deadline.
 ///
 /// # Returns
 ///
@@ -476,30 +484,197 @@ async fn connect_tcp(target: &Target, timeout: Duration) -> Result<TcpStream> {
 /// # Examples
 ///
 /// ```ignore
-/// let stream = connect_socket_addrs([first, second], Duration::from_millis(200)).await?;
+/// let stream = connect_socket_addrs([first, second], Duration::from_secs(10)).await?;
 /// ```
 async fn connect_socket_addrs(
     addrs: impl IntoIterator<Item = SocketAddr>,
     timeout: Duration,
 ) -> Result<TcpStream> {
+    connect_socket_addrs_with(addrs, timeout, TcpStream::connect).await
+}
+
+/// Dial `addrs` with `dial`, starting the next address after
+/// [`HAPPY_EYEBALLS_DELAY`] or as soon as the current attempt fails.
+///
+/// # Parameters
+///
+/// * `addrs` - Candidate socket addresses in caller order.
+/// * `timeout` - Per-attempt deadline from the moment that attempt is started.
+/// * `dial` - Connect function. `TcpStream::connect` is the production dialer.
+///   Tests pass a dialer that stalls one address.
+///
+/// # Returns
+///
+/// Returns the first established stream with `TCP_NODELAY` enabled. Later
+/// attempts are aborted.
+///
+/// # Errors
+///
+/// Returns the last dial error, a task failure, or an error when `addrs` is
+/// empty. `TCP_NODELAY` failure fails the whole dial.
+///
+/// # Examples
+///
+/// ```ignore
+/// let stream = connect_socket_addrs_with(addrs, timeout, TcpStream::connect).await?;
+/// ```
+async fn connect_socket_addrs_with<F, Fut>(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    timeout: Duration,
+    dial: F,
+) -> Result<TcpStream>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<TcpStream>> + Send + 'static,
+{
+    let addrs = stagger_families(addrs.into_iter().collect());
+    if addrs.is_empty() {
+        bail!("no address to dial");
+    }
+    let mut inflight: JoinSet<Result<TcpStream>> = JoinSet::new();
     let mut last_error = None;
-    let mut tried = false;
-    for addr in addrs {
-        tried = true;
-        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => {
-                enable_tcp_nodelay(&stream)?;
-                return Ok(stream);
+    let mut next = 1;
+    start_dial(&mut inflight, addrs[0], timeout, &dial);
+    loop {
+        if inflight.is_empty() {
+            break;
+        }
+        let start_another = next < addrs.len() && inflight.len() == 1;
+        tokio::select! {
+            biased;
+            joined = inflight.join_next() => {
+                match joined {
+                    Some(Ok(Ok(stream))) => {
+                        enable_tcp_nodelay(&stream)?;
+                        inflight.abort_all();
+                        return Ok(stream);
+                    }
+                    Some(Ok(Err(error))) => {
+                        last_error = Some(error);
+                        if next < addrs.len() {
+                            start_dial(&mut inflight, addrs[next], timeout, &dial);
+                            next += 1;
+                        }
+                    }
+                    Some(Err(error)) => {
+                        last_error = Some(anyhow::anyhow!("connect task failed: {error}"));
+                        if next < addrs.len() {
+                            start_dial(&mut inflight, addrs[next], timeout, &dial);
+                            next += 1;
+                        }
+                    }
+                    None => break,
+                }
             }
-            Ok(Err(error)) => last_error = Some(anyhow::Error::from(error)),
-            Err(_) => last_error = Some(anyhow::anyhow!("connect to {addr} timed out")),
+            _ = tokio::time::sleep(HAPPY_EYEBALLS_DELAY), if start_another => {
+                start_dial(&mut inflight, addrs[next], timeout, &dial);
+                next += 1;
+            }
         }
     }
     match last_error {
         Some(error) => Err(error),
-        None if !tried => bail!("no address to dial"),
         None => bail!("no address to dial"),
     }
+}
+
+/// Put the other address family immediately after the preferred first address.
+///
+/// # Parameters
+///
+/// * `addrs` - Addresses in DNS order. The family of `addrs[0]` is preferred.
+///
+/// # Returns
+///
+/// Returns one list. After the first address, families alternate, starting
+/// with the other family. A single-family list is unchanged.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```ignore
+/// let ordered = stagger_families(vec![ipv6, ipv6_next, ipv4]);
+/// ```
+fn stagger_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if addrs.len() < 2 {
+        return addrs;
+    }
+    let prefer_v6 = addrs[0].is_ipv6();
+    let mut preferred = Vec::new();
+    let mut other = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() == prefer_v6 {
+            preferred.push(addr);
+        } else {
+            other.push(addr);
+        }
+    }
+    let mut ordered = Vec::with_capacity(preferred.len() + other.len());
+    let mut preferred = preferred.into_iter();
+    let mut other = other.into_iter();
+    if let Some(first) = preferred.next() {
+        ordered.push(first);
+    }
+    loop {
+        let mut pushed = false;
+        if let Some(addr) = other.next() {
+            ordered.push(addr);
+            pushed = true;
+        }
+        if let Some(addr) = preferred.next() {
+            ordered.push(addr);
+            pushed = true;
+        }
+        if !pushed {
+            break;
+        }
+    }
+    ordered
+}
+
+/// Spawn one dial. The per-attempt deadline starts when the task starts.
+///
+/// # Parameters
+///
+/// * `inflight` - Set that owns the attempt.
+/// * `addr` - Address to pass to `dial`.
+/// * `timeout` - Deadline for this attempt only.
+/// * `dial` - Connect function used for this address.
+///
+/// # Returns
+///
+/// This function does not return a value. The result is taken from `inflight`.
+///
+/// # Errors
+///
+/// Dial errors and timeouts are stored in the join set. This function itself
+/// does not return them.
+///
+/// # Examples
+///
+/// ```ignore
+/// start_dial(&mut inflight, addr, timeout, &dial);
+/// ```
+fn start_dial<F, Fut>(
+    inflight: &mut JoinSet<Result<TcpStream>>,
+    addr: SocketAddr,
+    timeout: Duration,
+    dial: &F,
+) where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<TcpStream>> + Send + 'static,
+{
+    let attempt = dial(addr);
+    inflight.spawn(async move {
+        match tokio::time::timeout(timeout, attempt).await {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(error)) => Err(anyhow::Error::from(error)),
+            Err(_) => Err(anyhow::anyhow!("connect to {addr} timed out")),
+        }
+    });
 }
 
 /// Disable Nagle on an established TCP socket.
@@ -573,27 +748,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dial_order_interleaves_the_other_address_family() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1);
+        let v6_next = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3);
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2);
+        assert_eq!(
+            stagger_families(vec![v6, v6_next, v4]),
+            vec![v6, v4, v6_next]
+        );
+    }
+
     #[tokio::test]
     async fn connect_falls_through_a_timed_out_address() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener");
         let local = listener.local_addr().expect("local address");
+        let accept = tokio::spawn(async move {
+            listener.accept().await.expect("accept");
+        });
         let started = std::time::Instant::now();
-        let stream = connect_socket_addrs(
-            [
-                SocketAddr::new(
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
-                    1,
-                ),
-                local,
-            ],
-            Duration::from_millis(200),
+        // Port 9 is not contacted. The dialer stalls it so the test does not
+        // depend on an external blackhole address.
+        let stream = connect_socket_addrs_with(
+            [SocketAddr::from(([127, 0, 0, 1], 9)), local],
+            Duration::from_secs(5),
+            |addr| async move {
+                if addr.port() == 9 {
+                    std::future::pending::<io::Result<TcpStream>>().await
+                } else {
+                    TcpStream::connect(addr).await
+                }
+            },
         )
         .await
         .expect("second address");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "slow address blocked the next dial for {:?}",
+            started.elapsed()
+        );
         assert_eq!(stream.peer_addr().expect("peer"), local);
         assert!(stream.nodelay().expect("nodelay"));
+        accept.await.expect("accept task");
     }
 }

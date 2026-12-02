@@ -72,9 +72,12 @@ pub(super) async fn exchange(
             break response;
         }
     };
-    client
-        .write_all(&response.connection_close_header())
-        .await?;
+    with_timeout(
+        timeout,
+        "origin response write",
+        client.write_all(&response.connection_close_header()),
+    )
+    .await?;
     if response.has_body(method) {
         if body_is_framed(&response.headers) {
             forward_framed_body(remote, client, &response.headers).await?;

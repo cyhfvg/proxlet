@@ -13,7 +13,7 @@
 - 提供用户名/密码认证与来源 IP 白名单。
 - 通过内置 daemon 参数在后台运行。
 - 监听遇到瞬时错误时继续接受连接, 不会因此退出。
-- 拨号和握手使用 `--connect-timeout` 限制时间, 默认 10 秒. 已建立的隧道不受这个截止时间影响.
+- 拨号和握手使用 `--connect-timeout` 限制时间, 默认 10 秒. 某个地址拨号很慢时不会占满整个超时才尝试下一个: 下一个地址在 250 毫秒后开始, 当前尝试失败则立刻开始. 已建立的隧道不受这个截止时间影响.
 - 接受的客户端套接字和向外拨号的 TCP 连接都会启用 `TCP_NODELAY`。
 - 隧道转发使用 tokio 默认的 8 KiB 缓冲区. 每方向 256 KiB 的 loopback 测量没有显示更大缓冲区有明确收益。
 - 以单个可执行文件发布，便于部署。
@@ -272,7 +272,7 @@ Stop-Process -Id <PID> -Force
 | `-t, --type <type>` | 代理类型，默认值：`http` |
 | `--proxy <SCHEMA_URL>` | 上游代理 URL。URL 含 secret 时优先使用 `--proxy-file` |
 | `--proxy-file <FILE>` | 上游代理 URL 文件，mode 0600。与 `--proxy` 和 `PROXLET_PROXY` 互斥 |
-| `--connect-timeout <SECS>` | DNS、TCP 拨号和握手超时, 单位秒, 必须大于 0, 默认值: `10`. 已建立的隧道不会因此空闲断开 |
+| `--connect-timeout <SECS>` | DNS、TCP 拨号和握手超时, 单位秒, 必须大于 0, 默认值: `10`. 下一个地址在 250 毫秒后开始, 当前尝试失败则立刻开始. 已建立的隧道不会因此空闲断开 |
 | `--aes-secret <SECRET>` | 仅 `--type fakehttp` 使用的 AES secret。其他监听类型会启动失败。会出现在进程参数里，优先使用 `--aes-secret-file` |
 | `--aes-secret-file <FILE>` | AES secret 文件，mode 0600。仅 `--type fakehttp` 有效。与 `--aes-secret` 和 `PROXLET_AES_SECRET` 互斥 |
 | `--max-frame-size <KB>` | fakehttp 加密帧 payload 大小，单位 KiB，可选 `8`、`16`、`32`、`64`，默认值：`16` |

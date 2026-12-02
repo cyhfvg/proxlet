@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use anyhow::{Result, bail};
 use tokio::io::AsyncWriteExt;
 
-use crate::connector::{BoxStream, Connector, Target};
+use crate::connector::{BoxStream, Connector, Target, with_timeout};
 
 use super::Request;
 use super::forward;
@@ -50,7 +50,12 @@ pub(super) async fn try_forward(
     let opened = match connector.open_plain_http_upstream().await {
         Ok(opened) => opened,
         Err(error) => {
-            crate::camouflage::write_proxy_status(client, "502 Bad Gateway").await?;
+            with_timeout(
+                connector.connect_timeout(),
+                "upstream 502 response",
+                crate::camouflage::write_proxy_status(client, "502 Bad Gateway"),
+            )
+            .await?;
             crate::access::record(peer, protocol, Some(&logged), "error");
             return Err(error);
         }
@@ -60,7 +65,12 @@ pub(super) async fn try_forward(
     };
     if authorization.as_deref().is_some_and(has_control_char) {
         let _ = remote.shutdown().await;
-        crate::camouflage::write_proxy_status(client, "502 Bad Gateway").await?;
+        with_timeout(
+            connector.connect_timeout(),
+            "upstream 502 response",
+            crate::camouflage::write_proxy_status(client, "502 Bad Gateway"),
+        )
+        .await?;
         crate::access::record(peer, protocol, Some(&logged), "error");
         bail!("upstream proxy authorization contains a control character");
     }

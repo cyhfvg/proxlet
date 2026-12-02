@@ -82,15 +82,60 @@ jobs:
           if [ "${ARCHIVE_EXT}" = "tar.gz" ]; then
             tar -C dist -czf "${ASSET_BASENAME}.tar.gz" \
               "${BINARY_NAME}${ASSET_SUFFIX}" README.md LICENSE create_cert_key.sh
-          elif command -v zip >/dev/null 2>&1; then
-            (
-              cd dist
-              zip -9 "../${ASSET_BASENAME}.zip" \
-                "${BINARY_NAME}${ASSET_SUFFIX}" README.md LICENSE create_cert_key.sh
-            )
           else
-            tar -C dist -a -cf "${ASSET_BASENAME}.zip" \
-              "${BINARY_NAME}${ASSET_SUFFIX}" README.md LICENSE create_cert_key.sh
+            # Windows Explorer rejects Zip64 and general-purpose bit 11 (UTF-8).
+            # `tar -a` (bsdtar) writes both, so Explorer reports a corrupt zip
+            # while 7-Zip still extracts it. Write a DOS deflate zip instead.
+            if command -v python3 >/dev/null 2>&1; then
+              PACK_PYTHON=python3
+            elif command -v python >/dev/null 2>&1; then
+              PACK_PYTHON=python
+            else
+              echo "python is required to build an Explorer-compatible zip" >&2
+              exit 1
+            fi
+            "${PACK_PYTHON}" - "${ASSET_BASENAME}.zip" dist \
+              "${BINARY_NAME}${ASSET_SUFFIX}" README.md LICENSE create_cert_key.sh <<'PY'
+          import os
+          import sys
+          import time
+          import zipfile
+
+          out_path, root, *names = sys.argv[1:]
+          with zipfile.ZipFile(
+              out_path,
+              "w",
+              compression=zipfile.ZIP_DEFLATED,
+              allowZip64=False,
+          ) as archive:
+              for name in names:
+                  path = os.path.join(root, name)
+                  arcname = name.replace("\\", "/")
+                  info = zipfile.ZipInfo(filename=arcname)
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  info.create_system = 0
+                  info.create_version = 20
+                  info.extract_version = 20
+                  info.flag_bits = 0
+                  info.external_attr = 0
+                  info.date_time = time.localtime(os.path.getmtime(path))[:6]
+                  with open(path, "rb") as handle:
+                      archive.writestr(info, handle.read(), compresslevel=9)
+          blob = open(out_path, "rb").read()
+          if b"PK\x06\x06" in blob or b"PK\x06\x07" in blob:
+              raise SystemExit("zip contains Zip64 records; Windows Explorer rejects those")
+          offset = 0
+          while offset + 30 <= len(blob) and blob[offset:offset + 4] == b"PK\x03\x04":
+              flags = int.from_bytes(blob[offset + 6:offset + 8], "little")
+              if flags & 0x800:
+                  raise SystemExit("zip local header sets the UTF-8 flag; Windows Explorer rejects it")
+              if flags & 0x8:
+                  raise SystemExit("zip local header uses a data descriptor; Windows Explorer may reject it")
+              name_len = int.from_bytes(blob[offset + 26:offset + 28], "little")
+              extra_len = int.from_bytes(blob[offset + 28:offset + 30], "little")
+              comp_len = int.from_bytes(blob[offset + 18:offset + 22], "little")
+              offset += 30 + name_len + extra_len + comp_len
+          PY
           fi
 
           ls -la "${ASSET_BASENAME}.${ARCHIVE_EXT}"

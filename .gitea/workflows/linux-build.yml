@@ -1,0 +1,63 @@
+name: Linux Build
+
+on:
+  push:
+    branches:
+      # Snapshot branch from scripts/linux_ci_loop.sh. Tag pushes stay release builds.
+      - ci/snapshot-linux
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+env:
+  BINARY_NAME: proxlet
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve Gitea host
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The runner container may not resolve gitea-server.
+          GITEA_IP=$(python3 -c "import socket; print(socket.gethostbyname('gitea-server'))" 2>/dev/null || true)
+          if [ -z "${GITEA_IP}" ]; then
+            GITEA_IP="10.10.50.30"
+          fi
+          echo "${GITEA_IP} gitea-server" >> /etc/hosts
+          cat /etc/hosts
+
+      - name: Clone repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          # actions/checkout@v4 redirects to login in the runner container.
+          # Clone directly with the Actions token.
+          git clone --depth 1 --branch "${GITHUB_REF_NAME:-ci/snapshot-linux}" \
+            "http://x-access-token:${{ secrets.GITHUB_TOKEN }}@gitea-server:3000/${GITHUB_REPOSITORY}.git" \
+            /workspace/repo
+          cd /workspace/repo
+          git log -1 --format=%H
+
+      - name: Check Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+
+      - name: Run test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bin "${BINARY_NAME}"
+          file "target/release/${BINARY_NAME}"

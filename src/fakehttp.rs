@@ -84,7 +84,12 @@ pub async fn serve(
         match with_timeout(timeout, "fakehttp request header", read_header(&mut client)).await {
             Ok(header) => header,
             Err(_) => {
-                let _ = camouflage::write_not_found(&mut client).await;
+                let _ = with_timeout(
+                    timeout,
+                    "fakehttp timeout response",
+                    camouflage::write_not_found(&mut client),
+                )
+                .await;
                 return Ok(());
             }
         };
@@ -142,7 +147,12 @@ pub async fn serve(
     let hello = match with_timeout(timeout, "fakehttp hello", read_hello_chunk(&mut client)).await {
         Ok(hello) => hello,
         Err(_) => {
-            let _ = camouflage::write_not_found(&mut client).await;
+            let _ = with_timeout(
+                timeout,
+                "fakehttp timeout response",
+                camouflage::write_not_found(&mut client),
+            )
+            .await;
             return Ok(());
         }
     };

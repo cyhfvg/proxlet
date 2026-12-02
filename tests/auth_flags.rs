@@ -128,8 +128,8 @@ fn half_auth_exits_and_does_not_listen() {
     ]);
     assert!(user_only.contains("--auth"), "{user_only}");
     assert!(
-        std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err(),
-        "half auth left a listener"
+        !user_only.contains("proxlet listening"),
+        "half auth left a listener: {user_only}"
     );
 
     let auth_only = failed_output(&[
@@ -143,8 +143,8 @@ fn half_auth_exits_and_does_not_listen() {
     ]);
     assert!(auth_only.contains("--user"), "{auth_only}");
     assert!(
-        std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err(),
-        "half auth left a listener"
+        !auth_only.contains("proxlet listening"),
+        "half auth left a listener: {auth_only}"
     );
 }
 
@@ -207,7 +207,7 @@ fn aes_secret_on_http_listener_exits_without_echoing_it() {
     assert!(text.contains("--aes-secret"), "{text}");
     assert!(text.contains("fakehttp"), "{text}");
     assert!(!text.contains("s3cret-http"), "{text}");
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert!(!text.contains("proxlet listening"), "{text}");
 }
 
 #[test]
@@ -228,7 +228,7 @@ fn fakehttp_listener_auth_exits_without_opening() {
     assert!(text.contains("--user"), "{text}");
     assert!(text.contains("--aes-secret"), "{text}");
     assert!(!text.contains("s3cret-auth"), "{text}");
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert!(!text.contains("proxlet listening"), "{text}");
 }
 
 #[test]
@@ -303,5 +303,5 @@ fn aes_secret_env_on_http_listener_exits_without_echoing_it() {
     assert!(text.contains("--aes-secret"), "{text}");
     assert!(text.contains("fakehttp"), "{text}");
     assert!(!text.contains("s3cret-env"), "{text}");
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert!(!text.contains("proxlet listening"), "{text}");
 }

@@ -216,6 +216,7 @@ async fn serve_client(
 ///
 /// * `stream` - Accepted TCP stream.
 /// * `peer` - Client IP recorded in the access log.
+/// * `connector` - Shared upstream connector.
 /// * `auth` - Optional listener authentication credentials.
 /// * `tls` - Optional TLS acceptor used for HTTPS-looking clients.
 ///
@@ -225,8 +226,15 @@ async fn serve_client(
 ///
 /// # Errors
 ///
-/// Returns an error when the first byte cannot be read, TLS is required but not
-/// configured, TLS acceptance fails, or the selected protocol handler fails.
+/// Returns an error when the first read yields no bytes, times out, TLS is
+/// required but not configured, TLS acceptance fails, or the selected protocol
+/// handler fails.
+///
+/// # Examples
+///
+/// ```ignore
+/// serve_mixed(stream, peer, connector, config.auth.as_ref(), tls).await?;
+/// ```
 async fn serve_mixed(
     mut stream: TcpStream,
     peer: std::net::IpAddr,
@@ -234,11 +242,14 @@ async fn serve_mixed(
     auth: Option<&crate::cli::Auth>,
     tls: Option<TlsAcceptor>,
 ) -> Result<()> {
-    let mut first = [0_u8; 1];
-    crate::connector::with_timeout(
+    // One read takes the bytes already buffered. A 1-byte read leaves the
+    // rest of that segment queued and, on some stacks, the next read waits
+    // until another packet arrives. Replaying this buffer avoids that gap.
+    let mut buffered = vec![0_u8; MIXED_PREFIX_LIMIT];
+    let read = crate::connector::with_timeout(
         connector.connect_timeout(),
         "mixed protocol detection",
-        stream.read_exact(&mut first),
+        stream.read(&mut buffered),
     )
     .await?;
     // Mixed mode uses the first byte only for dispatch, then replays it through
@@ -262,12 +273,12 @@ async fn serve_mixed(
             let stream = crate::connector::with_timeout(
                 connector.connect_timeout(),
                 "TLS handshake",
-                tls.accept(PrefixStream::new(first.to_vec(), stream)),
+                tls.accept(client),
             )
             .await?;
             http::serve(Box::new(stream), &[], connector, auth, peer, "https").await
         }
-        byte => http::serve(Box::new(stream), &[byte], connector, auth, peer, "http").await,
+        _ => http::serve(Box::new(client), &[], connector, auth, peer, "http").await,
     }
 }
 
@@ -443,6 +454,7 @@ impl AsyncWrite for PrefixStream {
     }
 }
 
+const MIXED_PREFIX_LIMIT: usize = 1024;
 const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Decide whether an `accept` error means the listening socket is closed.

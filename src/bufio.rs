@@ -50,9 +50,9 @@ pub(crate) async fn read_until(
     what: &str,
 ) -> Result<Vec<u8>> {
     let mut buf = initial.to_vec();
+    let mut scan_from = 0;
     loop {
-        if let Some(end) = find_marker(&buf, marker) {
-            // 先找 marker 再检查长度, 这样块读越过 limit 时, 结束位置仍在 limit 内的 marker 仍然合法.
+        if let Some(end) = find_marker_from(&buf, marker, scan_from) {
             if end > limit {
                 bail!("{what} exceeds {limit} bytes");
             }
@@ -60,6 +60,7 @@ pub(crate) async fn read_until(
             unread(stream, &tail);
             return Ok(buf);
         }
+        scan_from = buf.len().saturating_sub(marker.len() - 1).max(scan_from);
         if buf.len() >= limit {
             bail!("{what} exceeds {limit} bytes");
         }
@@ -105,12 +106,13 @@ pub(crate) fn unread(stream: &mut BoxStream, bytes: &[u8]) {
     });
 }
 
-/// Locate `marker` and return the index just past it.
+/// Locate `marker` starting from `from` and return the index just past it.
 ///
 /// # Parameters
 ///
 /// * `buf` - Bytes already read.
 /// * `marker` - Terminator to find. An empty marker matches at the start.
+/// * `from` - Byte offset to start scanning from.
 ///
 /// # Returns
 ///
@@ -123,15 +125,19 @@ pub(crate) fn unread(stream: &mut BoxStream, bytes: &[u8]) {
 /// # Examples
 ///
 /// ```ignore
-/// let end = find_marker(b"AB\r\n\r\nCD", b"\r\n\r\n");
+/// let end = find_marker_from(b"AB\r\n\r\nCD", b"\r\n\r\n", 0);
 /// ```
-fn find_marker(buf: &[u8], marker: &[u8]) -> Option<usize> {
+fn find_marker_from(buf: &[u8], marker: &[u8], from: usize) -> Option<usize> {
     if marker.is_empty() {
         return Some(0);
     }
-    buf.windows(marker.len())
+    if from + marker.len() > buf.len() {
+        return None;
+    }
+    buf[from..]
+        .windows(marker.len())
         .position(|window| window == marker)
-        .map(|start| start + marker.len())
+        .map(|start| start + from + marker.len())
 }
 
 /// Stream that yields a prefix before delegating to an inner stream.

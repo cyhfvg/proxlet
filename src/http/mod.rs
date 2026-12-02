@@ -62,7 +62,12 @@ pub async fn serve(
         Err(_) => {
             // 客户端仍回伪装 404. 服务端只记失败, 不记原始头.
             crate::access::record(peer, protocol, None, "bad-request");
-            let _ = camouflage::write_not_found(&mut client).await;
+            with_timeout(
+                connector.connect_timeout(),
+                "camouflage response",
+                camouflage::write_not_found(&mut client),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -70,20 +75,35 @@ pub async fn serve(
         Ok(request) => request,
         Err(_) => {
             crate::access::record(peer, protocol, None, "bad-request");
-            camouflage::write_not_found(&mut client).await?;
+            with_timeout(
+                connector.connect_timeout(),
+                "bad-request response",
+                camouflage::write_not_found(&mut client),
+            )
+            .await?;
             return Ok(());
         }
     };
     if chain::request_has_control_header(&request.headers) {
         crate::access::record(peer, protocol, None, "bad-request");
-        camouflage::write_proxy_status(&mut client, "400 Bad Request").await?;
+        with_timeout(
+            connector.connect_timeout(),
+            "400 response",
+            camouflage::write_proxy_status(&mut client, "400 Bad Request"),
+        )
+        .await?;
         return Ok(());
     }
     // nmap GetRequest/HTTPOptions use origin-form paths such as `GET /`.
     // Answer those as a normal web server instead of leaking proxy errors.
     if !request.is_proxy_request() {
         crate::access::record(peer, protocol, None, "not-proxy");
-        camouflage::write_not_found(&mut client).await?;
+        with_timeout(
+            connector.connect_timeout(),
+            "not-proxy response",
+            camouflage::write_not_found(&mut client),
+        )
+        .await?;
         return Ok(());
     }
     if !request.is_authorized(auth) {
@@ -134,7 +154,12 @@ pub async fn serve(
     let mut remote = match connector.connect(&target).await {
         Ok(remote) => remote,
         Err(error) => {
-            camouflage::write_proxy_status(&mut client, "502 Bad Gateway").await?;
+            with_timeout(
+                connector.connect_timeout(),
+                "502 response",
+                camouflage::write_proxy_status(&mut client, "502 Bad Gateway"),
+            )
+            .await?;
             crate::access::record(peer, protocol, Some(&logged), "error");
             return Err(error);
         }
@@ -161,7 +186,12 @@ pub async fn serve(
         Ok(header) => header,
         Err(error) => {
             crate::access::record(peer, protocol, Some(&logged), "bad-request");
-            let _ = camouflage::write_proxy_status(&mut client, "400 Bad Request").await;
+            let _ = with_timeout(
+                connector.connect_timeout(),
+                "400 response",
+                camouflage::write_proxy_status(&mut client, "400 Bad Request"),
+            )
+            .await;
             return Err(error);
         }
     };

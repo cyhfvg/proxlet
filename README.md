@@ -14,7 +14,7 @@ proxy endpoint and optionally routing traffic through an upstream proxy.
 - Provides username/password authentication and source IP allowlists.
 - Runs in the background with a built-in daemon option.
 - Keeps accepting after transient listener errors instead of exiting.
-- Bounds DNS, TCP dials, and handshakes with `--connect-timeout` (default 10 seconds). Established tunnels are not idle-timed out.
+- Bounds DNS, TCP dials, and handshakes with `--connect-timeout` (default 10 seconds). A slow address does not use the whole timeout before the next address is dialed; the next one starts after 250ms, or sooner if the current attempt fails. Established tunnels are not idle-timed out.
 - Enables `TCP_NODELAY` on accepted client sockets and outbound TCP connections.
 - Relays tunnel bytes with tokio's default 8 KiB buffers. A 256 KiB bidirectional loopback benchmark did not show a clear gain from larger buffers.
 - Ships as a single executable for easy deployment.
@@ -317,7 +317,7 @@ Stop-Process -Id <PID> -Force
 | `-t, --type <type>` | Proxy type, default: `http` |
 | `--proxy <SCHEMA_URL>` | Upstream proxy URL. Prefer `--proxy-file` when the URL contains a secret |
 | `--proxy-file <FILE>` | Upstream proxy URL file, mode 0600. Mutually exclusive with `--proxy` and `PROXLET_PROXY` |
-| `--connect-timeout <SECS>` | DNS, TCP dial, and handshake timeout in seconds. Must be greater than zero. Default: `10`. Established tunnels are not idle-timed out |
+| `--connect-timeout <SECS>` | DNS, TCP dial, and handshake timeout in seconds. Must be greater than zero. Default: `10`. The next address starts after 250ms, or sooner if the current attempt fails. Established tunnels are not idle-timed out |
 | `--aes-secret <SECRET>` | AES secret for `--type fakehttp`. Rejected on other listener types. Visible in process arguments; prefer `--aes-secret-file` |
 | `--aes-secret-file <FILE>` | AES secret file, mode 0600. Requires `--type fakehttp`. Mutually exclusive with `--aes-secret` and `PROXLET_AES_SECRET` |
 | `--max-frame-size <KB>` | fakehttp encrypted frame payload size in KiB: `8`, `16`, `32`, or `64`; default: `16` |

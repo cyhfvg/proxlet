@@ -70,6 +70,7 @@ main() {
 
     log "checking shell script syntax"
     bash -n "${SCRIPT_DIR}/local_build.sh" "${SCRIPT_DIR}/pre_commit_check.sh" \
+        "${SCRIPT_DIR}/win_ci_loop.sh" "${SCRIPT_DIR}/linux_ci_loop.sh" \
         "${PROJECT_ROOT}/create_cert_key.sh"
 
     if [[ "${format_mode}" == "write" ]]; then

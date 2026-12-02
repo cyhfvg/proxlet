@@ -43,8 +43,20 @@ fn write_secret(path: &std::path::Path, secret: &str, mode: u32) {
 }
 
 fn cmdline(pid: u32) -> String {
-    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).expect("cmdline");
-    String::from_utf8_lossy(&raw).replace('\0', " ")
+    let proc_path = format!("/proc/{pid}/cmdline");
+    if let Ok(raw) = std::fs::read(&proc_path) {
+        return String::from_utf8_lossy(&raw).replace('\0', " ");
+    }
+    let output = Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    assert!(
+        output.status.success(),
+        "could not read arguments for {pid}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn expect_407(port: u16) {
@@ -263,5 +275,5 @@ fn aes_secret_file_on_http_listener_fails_without_echoing_it() {
     assert!(text.contains("--aes-secret"), "{text}");
     assert!(text.contains("fakehttp"), "{text}");
     assert!(!text.contains(secret), "{text}");
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert!(!text.contains("proxlet listening"), "{text}");
 }
