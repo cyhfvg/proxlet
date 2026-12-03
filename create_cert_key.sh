@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Git Bash rewrites a leading slash, so `-subj /CN=...` becomes
-# `C:/Program Files/Git/CN=...` before native openssl sees it.
+# Git Bash rewrites arguments that start with /. Keep /CN subjects, and
+# still convert /c/Users/... file paths for native openssl.
+
 if [[ -n "${MSYSTEM:-}" ]]; then
-    export MSYS_NO_PATHCONV=1
-    export MSYS2_ARG_CONV_EXCL='*'
+    export MSYS2_ARG_CONV_EXCL="/CN${MSYS2_ARG_CONV_EXCL:+;${MSYS2_ARG_CONV_EXCL}}"
 fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"

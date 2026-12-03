@@ -14,8 +14,8 @@ Last updated: 2026-12-03
   `--tls-cert <FILE> --tls-key <FILE>`.
 - Added `create_cert_key.sh` to generate a local CA and HTTPS proxy
   certificate/key files for quick setup.
-- `create_cert_key.sh` disables MSYS path conversion so Git Bash does not
-  rewrite `-subj /CN=...` into a `C:/Program Files/Git/...` path.
+- `create_cert_key.sh` excludes `/CN` from Git Bash path conversion so
+  `-subj /CN=...` stays a certificate subject and file paths still convert.
 - Implemented SOCKS5 CONNECT handling for IPv4, IPv6, and domain targets.
   Incoming SOCKS5 and SOCKS5h clients use the same standard SOCKS5 wire
   protocol; hostname targets remain available for remote DNS paths.
