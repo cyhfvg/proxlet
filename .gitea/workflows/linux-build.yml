@@ -22,10 +22,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # The job container cannot resolve gitea-server via DNS.
-          # Clone directly with the Actions token at the known Gitea IP.
+          # Clone directly with the Actions token.
           git clone --depth 1 --branch "${GITHUB_REF_NAME:-ci/snapshot-linux}" \
-            "http://x-access-token:${{ secrets.GITHUB_TOKEN }}@10.10.50.30:3000/${GITHUB_REPOSITORY}.git" \
+            "http://x-access-token:${{ secrets.GITHUB_TOKEN }}@gitea.home.lab:30000/${GITHUB_REPOSITORY}.git" \
             /workspace/repo
           cd /workspace/repo
           git log -1 --format=%H
