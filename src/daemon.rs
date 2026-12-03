@@ -61,6 +61,8 @@ pub fn spawn(cli: &Cli) -> Result<()> {
         .stdout(log_stdio(cli)?)
         .stderr(Stdio::null());
     configure_detached_process(&mut command);
+    #[cfg(windows)]
+    prevent_stdio_inheritance();
     let mut child = command
         .spawn()
         .context("could not start detached proxlet process")?;
@@ -609,6 +611,54 @@ fn configure_detached_process(command: &mut Command) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+}
+
+/// Clear the inherit bit on this process's standard handles.
+///
+/// # Parameters
+///
+/// This function takes no parameters.
+///
+/// # Returns
+///
+/// This function does not return a value.
+///
+/// # Errors
+///
+/// This function does not return errors. A failed `SetHandleInformation`
+/// leaves that handle inheritable.
+///
+/// # Examples
+///
+/// ```ignore
+/// prevent_stdio_inheritance();
+/// ```
+///
+/// Windows copies every inheritable handle into the child, not only the
+/// handles named in `STARTUPINFO`. `Command::output` in the tests waits for
+/// EOF on the parent's stdout pipe. The detached child must not keep that
+/// pipe open.
+#[cfg(windows)]
+fn prevent_stdio_inheritance() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(std_handle: u32) -> *mut std::ffi::c_void;
+        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+    unsafe {
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let handle = GetStdHandle(id);
+            if handle.is_null() || handle == (-1isize as *mut std::ffi::c_void) {
+                continue;
+            }
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
 }
 
 #[cfg(not(any(unix, windows)))]

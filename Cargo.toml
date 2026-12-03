@@ -12,7 +12,7 @@ base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 ipnet = "2.11"
 getrandom = "0.4"
-libc = "0.2"
+
 percent-encoding = "2.3"
 russh = { version = "0.61", default-features = false, features = [
     "ring",
@@ -41,6 +41,9 @@ webpki-roots = "1.0"
 criterion = { version = "0.5", features = ["async_tokio"] }
 rand_core = "0.10"
 tempfile = "3.23"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [[bench]]
 name = "proxy"
