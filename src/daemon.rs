@@ -510,13 +510,13 @@ fn discard_stderr() {
 fn discard_stderr() {
     use std::os::windows::io::AsRawHandle;
 
-    #[link("kernel32")]
-    extern "system" {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
         fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
         fn SetStdHandle(nStdHandle: u32, hHandle: *mut std::ffi::c_void) -> i32;
         fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
     }
-    const STD_ERROR_HANDLE: u32 = 0xFF_FFFF_04;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FF04;
 
     let nul = match std::fs::OpenOptions::new()
         .write(true)
