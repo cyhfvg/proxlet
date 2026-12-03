@@ -6,14 +6,13 @@
 
 use std::env;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -43,7 +42,7 @@ static CHILD_REPORTED: AtomicBool = AtomicBool::new(false);
 /// # Errors
 ///
 /// Returns an error when configuration, file checks, process spawn, the
-/// readiness pipe, or binding fails. A failed start does not leave the child
+/// readiness file, or binding fails. A failed start does not leave the child
 /// running.
 ///
 /// # Examples
@@ -60,12 +59,12 @@ pub fn spawn(cli: &Cli) -> Result<()> {
         .env(CHILD_MARKER, "1")
         .stdin(Stdio::null())
         .stdout(log_stdio(cli)?)
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
     configure_detached_process(&mut command);
     let mut child = command
         .spawn()
         .context("could not start detached proxlet process")?;
-    let addr = match wait_until_ready(&mut child) {
+    let addr = match wait_until_ready(child.id()) {
         Ok(addr) => addr,
         Err(error) => {
             stop_child(&mut child);
@@ -98,7 +97,7 @@ pub fn spawn(cli: &Cli) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error when the daemon status line cannot be written. Foreground
-/// runs do not use the status pipe.
+/// runs do not use the status file.
 ///
 /// # Examples
 ///
@@ -109,13 +108,91 @@ pub fn report_ready(addr: SocketAddr) -> Result<()> {
     if !is_daemon_child() {
         return Ok(());
     }
-    let mut stderr = io::stderr();
-    writeln!(stderr, "{READY_PREFIX}{addr}")?;
-    stderr.flush()?;
-    // 父进程读到这一行就会关掉管道读端. 先把 stderr 挪走, 避免后续写触发 SIGPIPE.
-    discard_stderr();
+    let status_file = status_file_for(std::process::id());
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&status_file)
+        .with_context(|| format!("could not open {}", status_file.display()))?;
+    use std::io::Write as _;
+    writeln!(file, "{READY_PREFIX}{addr}")?;
+    file.sync_all()?;
     CHILD_REPORTED.store(true, Ordering::Relaxed);
     Ok(())
+}
+
+/// Locate the daemon status file shared with the parent process.
+///
+/// # Parameters
+///
+/// * `pid` - Daemon child PID.
+///
+/// # Returns
+///
+/// Returns the status file path in the system temp directory.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```ignore
+/// let path = status_file_for(child.id());
+/// ```
+fn status_file_for(pid: u32) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("proxlet-daemon-{pid}.status"))
+}
+
+/// Check whether a child process has exited.
+///
+/// # Parameters
+///
+/// * `pid` - Child PID to probe.
+///
+/// # Returns
+///
+/// Returns `true` when the process no longer exists.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```ignore
+/// if child_exited(pid) { bail!("..."); }
+/// ```
+#[cfg(unix)]
+fn child_exited(pid: u32) -> bool {
+    let probe = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    probe != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
+}
+
+#[cfg(windows)]
+fn child_exited(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit: i32, process_id: u32)
+        -> *mut std::ffi::c_void;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return true;
+        }
+        CloseHandle(handle);
+        false
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn child_exited(_pid: u32) -> bool {
+    true
 }
 
 /// Report a startup failure to the daemon parent.
@@ -131,7 +208,7 @@ pub fn report_ready(addr: SocketAddr) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Write failures are ignored. The parent then observes a closed pipe.
+/// Write failures are ignored. The parent then sees no status file.
 ///
 /// # Examples
 ///
@@ -147,9 +224,17 @@ pub fn report_failure(error: &anyhow::Error) {
     let message = format!("{error:#}").replace(['\n', '\r'], "; ");
     println!("proxlet: {message}");
     let _ = io::stdout().flush();
-    let mut stderr = io::stderr();
-    let _ = writeln!(stderr, "{ERROR_PREFIX}{message}");
-    let _ = stderr.flush();
+    let status_file = status_file_for(std::process::id());
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&status_file)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{ERROR_PREFIX}{message}");
+        let _ = file.sync_all();
+    }
 }
 
 /// Check files and the upstream URL before detaching.
@@ -226,11 +311,11 @@ fn log_stdio(cli: &Cli) -> Result<Stdio> {
     Ok(Stdio::from(file))
 }
 
-/// Read the one-line child status.
+/// Read the one-line child status from a temporary file.
 ///
 /// # Parameters
 ///
-/// * `child` - Spawned child whose stderr is the status pipe.
+/// * `pid` - PID of the spawned child whose status file is read.
 ///
 /// # Returns
 ///
@@ -244,27 +329,29 @@ fn log_stdio(cli: &Cli) -> Result<Stdio> {
 /// # Examples
 ///
 /// ```ignore
-/// let addr = wait_until_ready(&mut child)?;
+/// let addr = wait_until_ready(child.id())?;
 /// ```
-fn wait_until_ready(child: &mut Child) -> Result<SocketAddr> {
-    let stderr = child
-        .stderr
-        .take()
-        .context("daemon status pipe was not created")?;
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut line = String::new();
-        let result = BufReader::new(stderr).read_line(&mut line);
-        let _ = sender.send((result, line));
-    });
-    let (result, line) = receiver
-        .recv_timeout(STARTUP_TIMEOUT)
-        .context("background proxlet did not start within 30s")?;
-    let read = result.context("could not read daemon status")?;
-    if read == 0 {
-        bail!("background proxlet exited before listening");
+fn wait_until_ready(pid: u32) -> Result<SocketAddr> {
+    let status_file = status_file_for(pid);
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&status_file) {
+            let line = text.lines().next().unwrap_or_default().to_owned();
+            if line.is_empty() {
+                if child_exited(pid) {
+                    bail!("background proxlet exited before listening");
+                }
+            } else {
+                return parse_status(&line);
+            }
+        } else if child_exited(pid) {
+            bail!("background proxlet exited before listening");
+        }
+        if Instant::now() >= deadline {
+            bail!("background proxlet did not start within 30s");
+        }
+        thread::sleep(Duration::from_millis(20));
     }
-    parse_status(&line)
 }
 
 /// Parse a ready or error status line.
@@ -456,84 +543,6 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
 /// ```
 fn current_executable() -> Result<std::path::PathBuf> {
     env::current_exe().context("could not determine current executable path")
-}
-
-#[cfg(unix)]
-/// Point stderr at `/dev/null` so a closed status pipe cannot raise SIGPIPE.
-///
-/// # Parameters
-///
-/// This function takes no parameters.
-///
-/// # Returns
-///
-/// This function does not return a value. Failure leaves stderr unchanged.
-///
-/// # Errors
-///
-/// This function does not return errors.
-///
-/// # Examples
-///
-/// ```ignore
-/// discard_stderr();
-/// ```
-fn discard_stderr() {
-    use std::os::unix::io::AsRawFd;
-
-    let Ok(null) = File::open("/dev/null") else {
-        return;
-    };
-    let _ = unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) };
-}
-
-#[cfg(windows)]
-/// Redirect stderr to NUL and close the inherited status pipe handle.
-///
-/// # Parameters
-///
-/// This function takes no parameters.
-///
-/// # Returns
-///
-/// This function does not return a value. Failure leaves stderr unchanged.
-///
-/// # Errors
-///
-/// This function does not return errors.
-///
-/// # Examples
-///
-/// ```ignore
-/// discard_stderr();
-/// ```
-fn discard_stderr() {
-    use std::os::windows::io::AsRawHandle;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
-        fn SetStdHandle(nStdHandle: u32, hHandle: *mut std::ffi::c_void) -> i32;
-        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
-    }
-    const STD_ERROR_HANDLE: u32 = 0xFFFF_FF04;
-
-    let nul = match std::fs::OpenOptions::new()
-        .write(true)
-        .create(false)
-        .open("NUL")
-    {
-        Ok(file) => file,
-        Err(_) => return,
-    };
-    let nul_handle = nul.as_raw_handle();
-    unsafe {
-        let old = GetStdHandle(STD_ERROR_HANDLE);
-        if !old.is_null() && old != nul_handle {
-            CloseHandle(old);
-        }
-        SetStdHandle(STD_ERROR_HANDLE, nul_handle);
-    }
 }
 
 #[cfg(unix)]
