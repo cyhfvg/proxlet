@@ -36,6 +36,18 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Check formatting
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo fmt --check
+
+      - name: Lint with clippy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+
       - name: Run test suite
         shell: pwsh
         run: |
