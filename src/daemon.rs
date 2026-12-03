@@ -487,8 +487,8 @@ fn discard_stderr() {
     let _ = unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) };
 }
 
-#[cfg(not(unix))]
-/// Leave stderr in place on platforms without SIGPIPE.
+#[cfg(windows)]
+/// Redirect stderr to NUL and close the inherited status pipe handle.
 ///
 /// # Parameters
 ///
@@ -496,7 +496,7 @@ fn discard_stderr() {
 ///
 /// # Returns
 ///
-/// This function does not return a value.
+/// This function does not return a value. Failure leaves stderr unchanged.
 ///
 /// # Errors
 ///
@@ -507,7 +507,34 @@ fn discard_stderr() {
 /// ```ignore
 /// discard_stderr();
 /// ```
-fn discard_stderr() {}
+fn discard_stderr() {
+    use std::os::windows::io::AsRawHandle;
+
+    #[link("kernel32")]
+    extern "system" {
+        fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+        fn SetStdHandle(nStdHandle: u32, hHandle: *mut std::ffi::c_void) -> i32;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+    }
+    const STD_ERROR_HANDLE: u32 = 0xFF_FFFF_04;
+
+    let nul = match std::fs::OpenOptions::new()
+        .write(true)
+        .create(false)
+        .open("NUL")
+    {
+        Ok(file) => file,
+        Err(_) => return,
+    };
+    let nul_handle = nul.as_raw_handle();
+    unsafe {
+        let old = GetStdHandle(STD_ERROR_HANDLE);
+        if !old.is_null() && old != nul_handle {
+            CloseHandle(old);
+        }
+        SetStdHandle(STD_ERROR_HANDLE, nul_handle);
+    }
+}
 
 #[cfg(unix)]
 /// Configure Unix child process detachment.
