@@ -18,18 +18,6 @@ jobs:
     name: Build linux
     runs-on: ubuntu-latest
     steps:
-      - name: Resolve Gitea host
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The runner container may not resolve gitea-server.
-          GITEA_IP=$(python3 -c "import socket; print(socket.gethostbyname('gitea-server'))" 2>/dev/null || true)
-          if [ -z "${GITEA_IP}" ]; then
-            GITEA_IP="10.10.50.30"
-          fi
-          echo "${GITEA_IP} gitea-server" >> /etc/hosts
-          cat /etc/hosts
-
       - name: Clone repository
         shell: bash
         run: |
