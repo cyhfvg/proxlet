@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# Git Bash rewrites a leading slash, so `-subj /CN=...` becomes
+# `C:/Program Files/Git/CN=...` before native openssl sees it.
+if [[ -n "${MSYSTEM:-}" ]]; then
+    export MSYS_NO_PATHCONV=1
+    export MSYS2_ARG_CONV_EXCL='*'
+fi
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly SCRIPT_DIR
 
