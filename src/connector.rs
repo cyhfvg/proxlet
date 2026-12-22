@@ -917,13 +917,15 @@ mod tests {
             listener.accept().await.expect("accept");
         });
         let started = std::time::Instant::now();
-        // Port 9 is not contacted. The dialer stalls it so the test does not
-        // depend on an external blackhole address.
+        // The first address is not contacted. The dialer stalls that exact
+        // socket address so the test does not depend on an external blackhole
+        // and cannot stall the listener if it happens to use the same port.
+        let stalled = SocketAddr::from(([127, 0, 0, 1], 9));
         let stream = connect_socket_addrs_with(
-            [SocketAddr::from(([127, 0, 0, 1], 9)), local],
+            [stalled, local],
             Duration::from_secs(5),
-            |addr| async move {
-                if addr.port() == 9 {
+            move |addr| async move {
+                if addr == stalled {
                     std::future::pending::<io::Result<TcpStream>>().await
                 } else {
                     TcpStream::connect(addr).await
