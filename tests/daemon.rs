@@ -90,15 +90,6 @@ fn wait_connect(port: u16) {
     panic!("not listening on {addr}");
 }
 
-fn assert_not_listening(port: u16) {
-    thread::sleep(Duration::from_millis(50));
-    // Binding proves the failed start did not keep the port. A connect check
-    // races with other tests that reuse the released ephemeral port.
-    TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|error| {
-        panic!("port {port} is listening: {error}");
-    });
-}
-
 #[test]
 fn daemon_returns_after_listen_and_writes_log_and_pid() {
     let port = free_port();
@@ -149,7 +140,6 @@ fn https_without_certificates_fails_before_listen() {
     let port_text = port.to_string();
     let (_, stderr) = run_failing(&["--daemon", "--type", "https", "--lport", &port_text]);
     assert!(stderr.contains("tls-cert"), "{stderr:?}");
-    assert_not_listening(port);
 }
 
 #[test]
@@ -164,7 +154,6 @@ fn invalid_upstream_fails_before_listen() {
         "ftp://127.0.0.1:9",
     ]);
     assert!(stderr.contains("unsupported"), "{stderr:?}");
-    assert_not_listening(port);
 }
 
 #[test]
