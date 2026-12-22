@@ -154,7 +154,34 @@ fn absolute_form_header(
 /// has_control_char("Basic eA==")
 /// ```
 pub(super) fn has_control_char(value: &str) -> bool {
-    value.chars().any(char::is_control)
+    has_forbidden_control(value, false)
+}
+
+/// Report whether text contains a forbidden control character.
+///
+/// # Parameters
+///
+/// * `value` - Text that would be forwarded.
+/// * `allow_htab` - When `true`, a horizontal tab is accepted. HTTP allows
+///   HTAB in a header value and in a response reason phrase.
+///
+/// # Returns
+///
+/// Returns `true` when the value must not be written.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```text
+/// has_forbidden_control("ok\tvalue", true)
+/// ```
+pub(super) fn has_forbidden_control(value: &str, allow_htab: bool) -> bool {
+    value
+        .chars()
+        .any(|ch| ch.is_control() && !(allow_htab && ch == '\t'))
 }
 
 /// Report whether a request header name or value contains a control character.
@@ -166,6 +193,7 @@ pub(super) fn has_control_char(value: &str) -> bool {
 /// # Returns
 ///
 /// Returns `true` when a name or value must be rejected instead of forwarded.
+/// A horizontal tab in a header value is accepted.
 ///
 /// # Errors
 ///
@@ -179,7 +207,7 @@ pub(super) fn has_control_char(value: &str) -> bool {
 pub(super) fn request_has_control_header(headers: &[(String, String)]) -> bool {
     headers
         .iter()
-        .any(|(name, value)| has_control_char(name) || has_control_char(value))
+        .any(|(name, value)| has_control_char(name) || has_forbidden_control(value, true))
 }
 
 /// Report whether the request line contains a control character.

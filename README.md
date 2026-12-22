@@ -79,8 +79,10 @@ port.
 HTTP forward-proxy requests are forwarded once and then closed. Path and query
 are copied unchanged. A method, request-target, version, header name, or
 header value containing a control character is rejected with 400 and the
-connection is closed. It is not rewritten or forwarded. An origin response
-that contains a control character is not written back to the client. `Host`
+connection is closed. It is not rewritten or forwarded. A horizontal tab in a
+header value is allowed. An origin response that contains a control character
+other than a horizontal tab in the reason phrase or a header value is not
+written back to the client. `Host`
 is rewritten to the target authority and hop-by-hop
 headers are not forwarded. `CONNECT` tunnels are unchanged. A target host
 containing a control character is rejected and is not spliced into an upstream

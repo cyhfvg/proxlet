@@ -240,6 +240,63 @@ async fn control_character_headers_are_rejected_and_not_forwarded() {
 }
 
 #[tokio::test]
+async fn header_value_horizontal_tab_is_forwarded() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+    let origin_addr = origin.local_addr().expect("origin address");
+    let origin_task = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.expect("origin accept");
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0_u8; 1];
+            stream.read_exact(&mut byte).await.expect("origin request");
+            header.push(byte[0]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200\tOK\r\nX-Foo: bar\tbaz\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .expect("origin response");
+        String::from_utf8(header).expect("UTF-8")
+    });
+    let (mut caller, proxy_client) = tokio::io::duplex(4096);
+    let connector = Arc::new(Connector::new(None, None).expect("connector"));
+    let proxy_task = tokio::spawn(async move {
+        proxlet::http::serve(
+            Box::new(proxy_client),
+            &[],
+            connector,
+            None,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            "http",
+        )
+        .await
+    });
+    caller
+        .write_all(
+            format!(
+                "GET http://{origin_addr}/ HTTP/1.1\r\nHost: {origin_addr}\r\nX-Foo: bar\tbaz\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("proxy request");
+    caller.shutdown().await.expect("request shutdown");
+    let mut response = Vec::new();
+    caller
+        .read_to_end(&mut response)
+        .await
+        .expect("proxy response");
+    let origin_header = origin_task.await.expect("origin task");
+    proxy_task.await.expect("proxy task").expect("proxy result");
+    assert!(
+        origin_header.contains("X-Foo: bar\tbaz\r\n"),
+        "{origin_header:?}"
+    );
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200\tOK\r\n"), "{text}");
+    assert!(text.contains("X-Foo: bar\tbaz\r\n"), "{text}");
+}
+
+#[tokio::test]
 async fn control_character_request_line_is_rejected_and_not_forwarded() {
     for request_line in [
         "GET http://ORIGIN/foo\0bar HTTP/1.1",

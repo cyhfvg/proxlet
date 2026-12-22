@@ -39,8 +39,10 @@ on networks where that trust decision is acceptable.
 
 Absolute-form schemes are matched without regard to ASCII case.
 A method, request-target, version, header name, or header value that
-contains a control character is rejected with 400. An origin response
-that contains a control character is not forwarded.
+contains a control character is rejected with 400. A horizontal tab in a
+header value is allowed. An origin response that contains a control
+character other than a horizontal tab in the reason phrase or a header
+value is not forwarded.
 `Content-Length` and chunked bodies are capped at 64 MiB, one chunk
 is capped at 1 MiB, and chunked trailers are capped at 64 KiB.
 When `--idle-timeout` is set, a stalled body copy is closed.
