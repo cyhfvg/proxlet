@@ -19,6 +19,7 @@
 - `--mcp` 在标准输入输出上提供 MCP 接口.
 - 接受的客户端套接字和向外拨号的 TCP 连接都会启用 `TCP_NODELAY`。
 - 隧道转发使用 tokio 默认的 8 KiB 缓冲区. 每方向 256 KiB 的 loopback 测量没有显示更大缓冲区有明确收益。
+- HTTP/1.1 请求带 `Expect: 100-continue` 时, 先回 `100 Continue` 再读正文. 其他 `Expect` 值回 417. 源站的 `101` 作为最终响应转发.
 - 以单个可执行文件发布，便于部署。
 
 ## 安装
@@ -289,7 +290,7 @@ Stop-Process -Id <PID> -Force
 | `--tls-cert <FILE>` | HTTPS 模式使用的证书文件 |
 | `--tls-key <FILE>` | HTTPS 模式使用的私钥文件 |
 
-运行 `proxlet --help` 可查看完整的命令行帮助。`proxlet --version` 打印版本号。当前版本是 0.3.1。
+运行 `proxlet --help` 可查看完整的命令行帮助。`proxlet --version` 打印版本号。当前版本是 0.3.2。
 
 文档索引见 [docs/README.md](docs/README.md)。
 

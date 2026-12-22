@@ -392,7 +392,9 @@ for run in extract_runs(data):
     verdict = workflow_verdict(run)
     if sha == expected and verdict is not False:
         html = str(run.get("html_url") or run.get("url") or "")
-        matched.append((run_id, status, conclusion, phase, html))
+        # Empty conclusion is common while a run is in progress. A placeholder
+        # keeps bash `read` from collapsing the tab-separated fields.
+        matched.append((run_id, status or "-", conclusion or "-", phase, html or "-"))
         continue
     if (
         verdict is True
@@ -484,6 +486,9 @@ apply_parsed_runs() {
                 TARGET_CONCLUSION="${conclusion}"
                 TARGET_PHASE="${phase}"
                 TARGET_URL="${html}"
+                [[ "${TARGET_STATUS}" == "-" ]] && TARGET_STATUS=""
+                [[ "${TARGET_CONCLUSION}" == "-" ]] && TARGET_CONCLUSION=""
+                [[ "${TARGET_URL}" == "-" ]] && TARGET_URL=""
                 ;;
             CANCEL)
                 maybe_cancel "${run_id}"

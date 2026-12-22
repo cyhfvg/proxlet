@@ -18,8 +18,6 @@ env:
   BINARY_NAME: proxlet
   CARGO_TERM_COLOR: always
   TARGET: x86_64-pc-windows-msvc
-  RUSTC_WRAPPER: sccache
-  SCCACHE_DIR: C:\gitea-runner\sccache
 
 jobs:
   build-windows:
@@ -62,8 +60,13 @@ jobs:
 
       - name: Show sccache stats
         shell: pwsh
-        run: sccache --show-stats
-        
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            sccache --show-stats
+          } else {
+            Write-Host "sccache is not installed; the build did not use a compiler wrapper"
+          }
+
       - name: Package release zip
         shell: pwsh
         run: |

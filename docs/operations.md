@@ -1,6 +1,6 @@
 # Operations
 
-Last updated: 2026-12-22
+Last updated: 2026-12-23
 
 ## Listener limits
 
@@ -14,6 +14,8 @@ Last updated: 2026-12-22
   or response body copy. A partial body read or write resets that
   deadline. The default `0` leaves tunnels and body copies unbounded.
 - `--connect-timeout <SECS>` still bounds DNS, dials, and handshakes only.
+- An HTTP/1.1 client that sends `Expect: 100-continue` receives
+  `100 Continue` before the proxy reads the request body.
 
 ## Shutdown
 
