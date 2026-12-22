@@ -111,6 +111,28 @@ pub struct Cli {
     )]
     pub connect_timeout: u64,
 
+    /// Maximum concurrent client connections. Extra clients are closed.
+    #[arg(
+        long,
+        value_name = "COUNT",
+        default_value_t = DEFAULT_MAX_CONNECTIONS,
+        value_parser = parse_max_connections
+    )]
+    pub max_connections: usize,
+
+    /// Close an established tunnel after this many idle seconds. 0 disables the idle timeout.
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = 0,
+        value_parser = parse_idle_timeout
+    )]
+    pub idle_timeout: u64,
+
+    /// Serve the Model Context Protocol on stdin/stdout instead of starting a listener.
+    #[arg(long, conflicts_with = "daemon")]
+    pub mcp: bool,
+
     /// PEM CA certificate bundle used to verify an HTTPS upstream proxy.
     #[arg(long, value_name = "FILE")]
     pub proxy_ca: Option<PathBuf>,
@@ -202,6 +224,7 @@ fn parse_max_frame_size(value: &str) -> std::result::Result<usize, String> {
 }
 
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 
 /// Parse a positive connect timeout in seconds.
 ///
@@ -225,6 +248,49 @@ fn parse_connect_timeout(value: &str) -> std::result::Result<u64, String> {
     } else {
         Ok(seconds)
     }
+}
+
+/// Parse a positive concurrent connection limit.
+///
+/// # Parameters
+///
+/// * `value` - Raw CLI value.
+///
+/// # Returns
+///
+/// Returns the accepted connection limit.
+///
+/// # Errors
+///
+/// Returns an error string when the input is not a positive integer.
+fn parse_max_connections(value: &str) -> std::result::Result<usize, String> {
+    let count = value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid max connections: {value}"))?;
+    if count == 0 {
+        Err("max connections must be greater than zero".to_owned())
+    } else {
+        Ok(count)
+    }
+}
+
+/// Parse an idle timeout in seconds. Zero disables the timeout.
+///
+/// # Parameters
+///
+/// * `value` - Raw CLI value.
+///
+/// # Returns
+///
+/// Returns the accepted idle timeout in seconds.
+///
+/// # Errors
+///
+/// Returns an error string when the input is not an integer.
+fn parse_idle_timeout(value: &str) -> std::result::Result<u64, String> {
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("invalid idle timeout: {value}"))
 }
 
 #[derive(Clone, Debug)]
@@ -322,6 +388,10 @@ pub struct Config {
     pub tls_key: Option<PathBuf>,
     /// DNS, TCP dial, and handshake deadline. Established tunnels are not affected.
     pub connect_timeout: Duration,
+    /// Maximum concurrent client connections.
+    pub max_connections: usize,
+    /// Idle timeout for an established tunnel. `None` disables the timeout.
+    pub idle_timeout: Option<Duration>,
 }
 
 impl Cli {
@@ -353,10 +423,14 @@ impl Cli {
         let auth = match (self.username, password) {
             (Some(username), Some(password)) => Some(Auth { username, password }),
             (None, None) => None,
-            (Some(_), None) => bail!("--user requires --auth"),
-            (None, Some(_)) => bail!("--auth requires --user"),
+            (Some(_), None) => {
+                bail!("--user requires --auth, --auth-file, or PROXLET_AUTH")
+            }
+            (None, Some(_)) => bail!("a password source requires --user"),
         };
-        let listen = crate::access::resolve_listen_address(&self.lhost, self.lport).await?;
+        let connect_timeout = Duration::from_secs(self.connect_timeout);
+        let listen =
+            crate::access::resolve_listen_address(&self.lhost, self.lport, connect_timeout).await?;
         Ok(Config {
             listen,
             allowed_ips: self.allow_ip,
@@ -368,7 +442,9 @@ impl Cli {
             upstream_ca: self.proxy_ca,
             tls_cert: self.tls_cert,
             tls_key: self.tls_key,
-            connect_timeout: Duration::from_secs(self.connect_timeout),
+            connect_timeout,
+            max_connections: self.max_connections,
+            idle_timeout: (self.idle_timeout > 0).then(|| Duration::from_secs(self.idle_timeout)),
         })
     }
 

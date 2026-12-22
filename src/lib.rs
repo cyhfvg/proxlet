@@ -23,6 +23,8 @@ pub mod daemon;
 pub mod fakehttp;
 /// HTTP forward proxy listener.
 pub mod http;
+/// Model Context Protocol stdio server.
+pub mod mcp;
 /// Server runtime and protocol dispatch.
 pub mod server;
 /// SOCKS5 listener.

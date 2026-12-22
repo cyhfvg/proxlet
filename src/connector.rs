@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
@@ -22,6 +22,7 @@ use url::Url;
 use crate::fakehttp;
 
 mod protocol;
+mod relay;
 mod socks;
 mod ssh;
 mod upstream;
@@ -30,6 +31,8 @@ use protocol::establish_http_tunnel;
 use socks::open_socks5;
 use ssh::{SshSessions, cached_private_key, open_ssh_channel};
 use upstream::{SshAuthenticationMethod, Upstream, add_ca_certificates, parse_upstream};
+
+pub use relay::{relay, relay_with_idle};
 
 /// Async stream requirements shared by all proxlet transport implementations.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -127,6 +130,7 @@ pub struct Connector {
     ssh_sessions: Arc<SshSessions>,
     fakehttp_max_frame_size: usize,
     connect_timeout: Duration,
+    idle_timeout: Option<Duration>,
 }
 
 impl Connector {
@@ -185,6 +189,7 @@ impl Connector {
             ssh_sessions: Arc::new(SshSessions::new()),
             fakehttp_max_frame_size,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            idle_timeout: None,
         })
     }
 
@@ -259,6 +264,51 @@ impl Connector {
     /// ```
     pub fn connect_timeout(&self) -> Duration {
         self.connect_timeout
+    }
+
+    /// Replace the idle timeout applied to established tunnels.
+    ///
+    /// # Parameters
+    ///
+    /// * `self` - Connector to update.
+    /// * `timeout` - Idle deadline. `None` leaves tunnels unbounded.
+    ///
+    /// # Returns
+    ///
+    /// Returns the connector with the idle timeout replaced.
+    ///
+    /// # Errors
+    ///
+    /// This function does not return errors.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let connector = Connector::new(None, None)?
+    ///     .with_idle_timeout(Some(Duration::from_secs(60)));
+    /// ```
+    pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// Return the idle timeout applied to established tunnels.
+    ///
+    /// # Returns
+    ///
+    /// Returns the idle deadline, or `None` when tunnels are not idle-timed out.
+    ///
+    /// # Errors
+    ///
+    /// This function does not return errors.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let timeout = connector.idle_timeout();
+    /// ```
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout
     }
 
     /// Connect to a target through the configured upstream path.
@@ -702,30 +752,6 @@ pub(crate) fn enable_tcp_nodelay(stream: &TcpStream) -> Result<()> {
         .context("could not enable TCP_NODELAY")
 }
 
-/// Relay bytes bidirectionally between a client stream and a remote stream.
-///
-/// # Parameters
-///
-/// * `client` - Client-side stream.
-/// * `remote` - Remote target or upstream stream.
-///
-/// # Returns
-///
-/// Returns `Ok(())` after both directions finish copying. Buffered writes
-/// accepted before `relay` are flushed first so a later `copy_bidirectional`
-/// cannot leave them stranded in user space.
-///
-/// # Errors
-///
-/// Returns I/O errors from either stream.
-pub async fn relay(mut client: BoxStream, mut remote: BoxStream) -> io::Result<()> {
-    client.flush().await?;
-    remote.flush().await?;
-    tokio::io::copy_bidirectional(&mut client, &mut remote)
-        .await
-        .map(|_| ())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,13 +797,15 @@ mod tests {
             listener.accept().await.expect("accept");
         });
         let started = std::time::Instant::now();
-        // Port 9 is not contacted. The dialer stalls it so the test does not
-        // depend on an external blackhole address.
+        // The first address is not contacted. The dialer stalls that exact
+        // socket address so the test does not depend on an external blackhole
+        // and cannot stall the listener if it happens to use the same port.
+        let stalled = SocketAddr::from(([127, 0, 0, 1], 9));
         let stream = connect_socket_addrs_with(
-            [SocketAddr::from(([127, 0, 0, 1], 9)), local],
+            [stalled, local],
             Duration::from_secs(5),
-            |addr| async move {
-                if addr.port() == 9 {
+            move |addr| async move {
+                if addr == stalled {
                     std::future::pending::<io::Result<TcpStream>>().await
                 } else {
                     TcpStream::connect(addr).await

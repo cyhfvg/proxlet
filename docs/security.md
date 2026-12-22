@@ -1,0 +1,42 @@
+# Security notes
+
+Last updated: 2026-12-22
+
+## Listener exposure
+
+Bind a public address only with authentication or `--allow-ip`. A
+non-loopback listener without either control prints a startup warning.
+
+`--max-connections` limits how many clients can occupy tasks and sockets
+at once.
+
+## Secrets
+
+Prefer `--auth-file`, `--aes-secret-file`, `--proxy-file`, or the matching
+environment variables. Flag values remain visible in process arguments.
+
+On Unix, secret files must not be group- or world-readable. A TLS private
+key with those bits set still loads, and startup warns.
+
+## fakehttp
+
+Encrypted fakehttp is protocol v3. Both ends must run this version.
+
+- Key material is derived with HKDF-SHA256 from the secret, client nonce,
+  and server salt.
+- The listener remembers client nonces in two generations of 4096 entries
+  so a captured handshake cannot be replayed immediately after the first
+  window fills.
+- A listener or upstream with no secret still starts and warns that the
+  tunnel is plaintext.
+
+## SSH upstream
+
+SSH host keys are accepted without a `known_hosts` check. Use this only
+on networks where that trust decision is acceptable.
+
+## HTTP forwarding
+
+Absolute-form schemes are matched without regard to ASCII case.
+`Content-Length` and chunked bodies are capped at 64 MiB, one chunk
+is capped at 1 MiB, and chunked trailers are capped at 64 KiB.

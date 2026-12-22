@@ -12,6 +12,8 @@ use std::task::{Context, Poll};
 use anyhow::{Context as _, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
@@ -19,7 +21,7 @@ use crate::cli::{Cli, Config, ProxyType};
 use crate::connector::Connector;
 use crate::{fakehttp, http, socks};
 
-/// Run the proxlet server until the listening socket is closed.
+/// Run the proxlet server until shutdown or the listening socket is closed.
 ///
 /// # Parameters
 ///
@@ -27,9 +29,8 @@ use crate::{fakehttp, http, socks};
 ///
 /// # Returns
 ///
-/// This function normally runs forever. Transient `accept` errors are logged
-/// and retried. It returns after listener setup fails or the listening socket
-/// is closed.
+/// Returns `Ok(())` after SIGINT or SIGTERM drains in-flight connections.
+/// Transient `accept` errors are logged and retried.
 ///
 /// # Errors
 ///
@@ -48,7 +49,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             config.upstream_ca.as_deref(),
             config.max_frame_size,
         )?
-        .with_connect_timeout(config.connect_timeout),
+        .with_connect_timeout(config.connect_timeout)
+        .with_idle_timeout(config.idle_timeout),
     );
     connector.preload().await?;
     let tls = load_tls(&config)?;
@@ -87,43 +89,140 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
     crate::daemon::report_ready(local)?;
 
+    let connections = Arc::new(Semaphore::new(config.max_connections));
+    let mut tasks = JoinSet::new();
+    let mut shutdown = spawn_shutdown_watch();
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) if accept_error_is_fatal(&error) => {
-                let error = anyhow::Error::from(error).context("listening socket is closed");
-                log_line(format!("proxlet: {error:#}"));
-                return Err(error);
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                log_line("proxlet: shutdown requested; draining connections");
+                break;
             }
-            Err(error) => {
-                // EMFILE, ENFILE, ECONNABORTED, ENOBUFS 这类错误不能结束进程.
-                log_line(format!("proxlet: accept failed: {error:#}; retrying"));
-                tokio::time::sleep(ACCEPT_BACKOFF).await;
-                continue;
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) if accept_error_is_fatal(&error) => {
+                        let error = anyhow::Error::from(error).context("listening socket is closed");
+                        log_line(format!("proxlet: {error:#}"));
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        // EMFILE, ENFILE, ECONNABORTED, ENOBUFS 这类错误不能结束进程.
+                        log_line(format!("proxlet: accept failed: {error:#}; retrying"));
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                };
+                // The allow-list is checked before spawning so rejected clients do not
+                // consume per-connection task resources.
+                if !config.allowed_ips.is_empty()
+                    && !config
+                        .allowed_ips
+                        .iter()
+                        .any(|allowed| allowed.contains(&peer.ip()))
+                {
+                    crate::access::record(peer.ip(), "-", None, "rejected");
+                    continue;
+                }
+                let Ok(permit) = connections.clone().try_acquire_owned() else {
+                    crate::access::record(peer.ip(), "-", None, "rejected");
+                    log_line(format!(
+                        "proxlet: connection from {} rejected: max connections reached",
+                        peer.ip()
+                    ));
+                    continue;
+                };
+                let config = config.clone();
+                let connector = connector.clone();
+                let tls = tls.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    if let Err(error) = serve_client(stream, peer.ip(), config, connector, tls).await {
+                        log_line(format!(
+                            "proxlet: connection from {} failed: {error:#}",
+                            peer.ip()
+                        ));
+                    }
+                });
             }
-        };
-        // The allow-list is checked before spawning so rejected clients do not
-        // consume per-connection task resources.
-        if !config.allowed_ips.is_empty()
-            && !config
-                .allowed_ips
-                .iter()
-                .any(|allowed| allowed.contains(&peer.ip()))
-        {
-            crate::access::record(peer.ip(), "-", None, "rejected");
-            continue;
         }
-        let config = config.clone();
-        let connector = connector.clone();
-        let tls = tls.clone();
-        tokio::spawn(async move {
-            if let Err(error) = serve_client(stream, peer.ip(), config, connector, tls).await {
-                log_line(format!(
-                    "proxlet: connection from {} failed: {error:#}",
-                    peer.ip()
-                ));
+    }
+    drop(listener);
+    let drain = tokio::time::timeout(config.connect_timeout, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drain.is_err() {
+        tasks.abort_all();
+        log_line("proxlet: shutdown drain timed out; remaining connections were aborted");
+    }
+    Ok(())
+}
+
+/// Start a task that watches SIGINT, and SIGTERM on Unix, for the process life.
+///
+/// # Parameters
+///
+/// This function takes no parameters.
+///
+/// # Returns
+///
+/// Returns a watch receiver that changes when a shutdown signal arrives.
+/// Listeners stay registered even when the accept loop is handling a client.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```ignore
+/// let mut shutdown = spawn_shutdown_watch();
+/// shutdown.changed().await?;
+/// ```
+fn spawn_shutdown_watch() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+/// Wait for SIGINT, and on Unix also SIGTERM.
+///
+/// # Parameters
+///
+/// This function takes no parameters.
+///
+/// # Returns
+///
+/// Returns when a shutdown signal arrives.
+///
+/// # Errors
+///
+/// Signal registration failures fall back to SIGINT only.
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
             }
-        });
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -318,10 +417,52 @@ fn load_tls(config: &Config) -> Result<Option<TlsAcceptor>> {
                 key_path.display()
             )
         })?;
+    warn_if_key_is_shared(key_path)?;
     let server = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     Ok(Some(TlsAcceptor::from(Arc::new(server))))
+}
+
+/// Warn when a TLS private key is readable by group or other users.
+///
+/// # Parameters
+///
+/// * `path` - Private key path.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after the optional warning is printed.
+///
+/// # Errors
+///
+/// Returns an error when the file metadata cannot be read.
+///
+/// # Examples
+///
+/// ```ignore
+/// warn_if_key_is_shared(Path::new("certs/proxlet-key.pem"))?;
+/// ```
+fn warn_if_key_is_shared(path: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .with_context(|| format!("could not stat {}", path.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            log_line(format!(
+                "proxlet: {} is readable by other users; prefer mode 0600",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 /// Stream wrapper that replays bytes already consumed during protocol detection.

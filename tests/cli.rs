@@ -107,6 +107,29 @@ fn connect_timeout_defaults_to_ten_seconds_and_rejects_zero() {
 }
 
 #[test]
+fn connection_limit_and_idle_timeout_defaults() {
+    let cli = Cli::try_parse_from(["proxlet"]).expect("defaults");
+    assert_eq!(cli.max_connections, 1024);
+    assert_eq!(cli.idle_timeout, 0);
+    assert!(!cli.mcp);
+
+    let cli = Cli::try_parse_from([
+        "proxlet",
+        "--max-connections",
+        "8",
+        "--idle-timeout",
+        "30",
+        "--mcp",
+    ])
+    .expect("limits");
+    assert_eq!(cli.max_connections, 8);
+    assert_eq!(cli.idle_timeout, 30);
+    assert!(cli.mcp);
+    assert!(Cli::try_parse_from(["proxlet", "--max-connections", "0"]).is_err());
+    assert!(Cli::try_parse_from(["proxlet", "--mcp", "--daemon"]).is_err());
+}
+
+#[test]
 fn proxy_help_includes_uri_examples() {
     let mut help = Vec::new();
     Cli::command().write_help(&mut help).expect("help renders");
@@ -157,7 +180,7 @@ async fn into_config_rejects_half_auth_without_opening_a_proxy() {
         Cli::try_parse_from(["proxlet", "--user", "alice", "--auth", "secret"]).expect("pair");
     user_only.password = None;
     let error = user_only.into_config().await.expect_err("user only");
-    assert!(error.to_string().contains("--auth"), "{error:#}");
+    assert!(error.to_string().contains("--auth-file"), "{error:#}");
 
     let mut auth_only =
         Cli::try_parse_from(["proxlet", "--user", "alice", "--auth", "secret"]).expect("pair");

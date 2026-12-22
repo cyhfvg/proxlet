@@ -20,6 +20,9 @@ use proxlet::Cli;
 /// server execution fails.
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.mcp {
+        return proxlet::mcp::serve_stdio();
+    }
     if cli.daemon {
         return proxlet::daemon::spawn(&cli);
     }

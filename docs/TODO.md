@@ -1,11 +1,9 @@
 # proxlet TODO
 
-Last updated: 2026-08-16
+Last updated: 2026-12-22
 
 ## Next Work
 
-- Add graceful shutdown and connection-count/idle-timeout controls for
-  long-running service deployments.
 - Add IPv4/IPv6 and CIDR allowlist integration coverage.
 - Add multi-platform release validation that inspects produced binaries for
   unintended runtime shared-library dependencies.

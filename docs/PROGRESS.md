@@ -1,6 +1,6 @@
 # proxlet Implementation Progress
 
-Last updated: 2026-12-03
+Last updated: 2026-12-22
 
 ## Implemented
 
@@ -157,3 +157,20 @@ Last updated: 2026-12-03
 - Relay flushes both ends before copying so buffered writes are not left in
   user space. fakehttp chunked and crypto writers report accepted bytes only
   after the queued frame has been drained, including short writes.
+- `--max-connections` caps concurrent clients (default 1024). Extra accepts
+  are closed and logged as `rejected`.
+- `--idle-timeout` closes an established tunnel after that many silent
+  seconds. Each direction copies independently, so a slow write does not
+  pause reverse traffic. The default `0` keeps tunnels unbounded.
+- SIGINT, and SIGTERM on Unix, stop accepting and drain in-flight work for
+  up to `--connect-timeout` seconds.
+- HTTP absolute-form schemes are matched without regard to ASCII case.
+  Forwarded bodies are capped at 64 MiB.
+- SOCKS5 local DNS and listen-host DNS use `--connect-timeout`.
+- fakehttp protocol v3 derives keys with HKDF-SHA256 and remembers client
+  nonces in two generations of 4096 entries.
+- `src/fakehttp.rs` request and response parsing lives in
+  `src/fakehttp/message.rs`.
+- `--mcp` serves version, describe, and validate tools over stdio.
+- Daemon startup deletes the temporary status file after the parent reads it.
+- A group- or world-readable TLS private key prints a startup warning.

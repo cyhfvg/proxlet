@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::camouflage;
 use crate::cli::Auth;
-use crate::connector::{BoxStream, Connector, Target, relay, with_timeout};
+use crate::connector::{BoxStream, Connector, Target, with_timeout};
 
 pub(super) const MAX_HEADER_SIZE: usize = 64 * 1024;
 
@@ -122,9 +122,7 @@ pub async fn serve(
         .await?;
         return Ok(());
     }
-    if !request.method.eq_ignore_ascii_case("CONNECT")
-        && (request.uri.starts_with("https://") || request.uri.starts_with("HTTPS://"))
-    {
+    if !request.method.eq_ignore_ascii_case("CONNECT") && uri_scheme_is(&request.uri, "https") {
         let logged = request.target().ok().map(|target| target.authority());
         crate::access::record(peer, protocol, logged.as_deref(), "bad-request");
         with_timeout(
@@ -177,7 +175,9 @@ pub async fn serve(
             client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n"),
         )
         .await?;
-        if let Err(error) = relay(client, remote).await {
+        if let Err(error) =
+            crate::connector::relay_with_idle(client, remote, connector.idle_timeout()).await
+        {
             crate::access::record(peer, protocol, Some(&logged), "error");
             return Err(error.into());
         }
@@ -331,10 +331,8 @@ impl Request {
     /// ```
     fn is_proxy_request(&self) -> bool {
         self.method.eq_ignore_ascii_case("CONNECT")
-            || self.uri.starts_with("http://")
-            || self.uri.starts_with("https://")
-            || self.uri.starts_with("HTTP://")
-            || self.uri.starts_with("HTTPS://")
+            || uri_scheme_is(&self.uri, "http")
+            || uri_scheme_is(&self.uri, "https")
     }
 
     /// Check listener Basic authentication for this request.
@@ -394,7 +392,8 @@ impl Request {
         let uri = Url::parse(&self.uri)
             .map_err(|_| anyhow::anyhow!("forward proxy requests must use an absolute URI"))?;
         match uri.scheme() {
-            "http" | "https" => {}
+            scheme
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => {}
             scheme => bail!("unsupported HTTP request URI scheme: {scheme}"),
         }
         Ok(Target::new(
@@ -432,6 +431,32 @@ impl Request {
         forward::append_forwarded_headers(&mut rewritten, &self.headers, Some(&authority));
         Ok(rewritten.into_bytes())
     }
+}
+
+/// Report whether `uri` starts with `scheme://` in any ASCII case.
+///
+/// # Parameters
+///
+/// * `uri` - Request target.
+/// * `scheme` - Lowercase scheme name such as `http` or `https`.
+///
+/// # Returns
+///
+/// Returns `true` when the URI uses that scheme.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```text
+/// uri_scheme_is("Http://example.com/", "http") -> true
+/// ```
+fn uri_scheme_is(uri: &str, scheme: &str) -> bool {
+    uri.len() > scheme.len() + 2
+        && uri.as_bytes()[scheme.len()..].starts_with(b"://")
+        && uri[..scheme.len()].eq_ignore_ascii_case(scheme)
 }
 
 /// Parse an HTTP authority into a target.
@@ -588,6 +613,18 @@ mod tests {
     fn treats_origin_form_scanner_probe_as_non_proxy() {
         let request = Request::parse(b"GET / HTTP/1.0\r\n\r\n").expect("request");
         assert!(!request.is_proxy_request());
+    }
+
+    #[test]
+    fn treats_mixed_case_absolute_form_as_a_proxy_request() {
+        let request =
+            Request::parse(b"GET Http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .expect("request");
+        assert!(request.is_proxy_request());
+        let https =
+            Request::parse(b"GET Https://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                .expect("request");
+        assert!(https.is_proxy_request());
     }
 
     #[test]

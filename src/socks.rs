@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::Auth;
-use crate::connector::{BoxStream, Connector, Target, relay, with_timeout};
+use crate::connector::{BoxStream, Connector, Target, with_timeout};
 
 /// Serve one SOCKS5 client connection.
 ///
@@ -75,7 +75,9 @@ pub async fn serve(
         }
     };
     with_timeout(timeout, "SOCKS reply", write_reply(&mut client, 0x00)).await?;
-    if let Err(error) = relay(client, remote).await {
+    if let Err(error) =
+        crate::connector::relay_with_idle(client, remote, connector.idle_timeout()).await
+    {
         crate::access::record(peer, protocol, Some(&logged), "error");
         return Err(error.into());
     }

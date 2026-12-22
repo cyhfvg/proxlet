@@ -1,16 +1,16 @@
 //! fakehttp proxlet-to-proxlet transport implementation.
 //!
 //! fakehttp wraps arbitrary proxy traffic in HTTP-looking requests and
-//! responses. The v2 handshake keeps the URL path constant and carries the
+//! responses. The v3 handshake keeps the URL path constant and carries the
 //! tunnel target inside the first body chunk. When an AES secret is
 //! configured, that hello frame is AES-256-GCM encrypted and authenticated
 //! over the full handshake transcript (method, path, Host, frame size,
 //! encoding), so an on-path attacker cannot redirect the tunnel by rewriting
 //! the request. The client contributes a random nonce and the server answers
-//! with a random salt; both feed key derivation, which makes replayed
-//! handshakes fail and prevents GCM nonce reuse across sessions.
+//! with a random salt; both feed HKDF-SHA256 key derivation, which makes
+//! replayed handshakes fail and prevents GCM nonce reuse across sessions.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -21,38 +21,41 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::camouflage;
-use crate::connector::{BoxStream, Connector, Target, relay, with_timeout};
+use crate::connector::{BoxStream, Connector, Target, with_timeout};
 
 mod chunked;
 mod crypto;
+mod message;
 
 use chunked::chunked_body_stream;
 pub use crypto::CryptoRole;
 use crypto::{encrypt_stream, open_hello, seal_hello};
+pub(super) use message::normalize_max_frame_size;
+use message::{Request, Response, parse_authority};
 
 const MAX_HEADER_SIZE: usize = 64 * 1024;
 /// Default fakehttp encrypted frame payload size in bytes.
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 16 * 1024;
-const MAX_SUPPORTED_FRAME_SIZE: usize = 64 * 1024;
-const SALT_SIZE: usize = 16;
+pub(super) const MAX_SUPPORTED_FRAME_SIZE: usize = 64 * 1024;
+pub(super) const SALT_SIZE: usize = 16;
 const HELLO_TAG_SIZE: usize = 16;
 const HELLO_HEADER_SIZE: usize = 4;
 /// Largest accepted hello frame payload: the target authority (max 255 bytes
 /// of host plus port text) plus the AES-GCM tag.
 const MAX_HELLO_PAYLOAD: usize = 512 + HELLO_TAG_SIZE;
 /// Fixed fakehttp request path; the tunnel target is not in the URL.
-const FAKEHTTP_PATH: &str = "/api/v1/stream";
-const CRYPTO_ENCODING: &str = "aes-256-gcm";
-const MAX_FRAME_SIZE_HEADER: &str = "X-Proxlet-Max-Frame-Size";
-const NONCE_HEADER: &str = "X-Proxlet-Nonce";
-const SALT_HEADER: &str = "X-Proxlet-Salt";
+pub(super) const FAKEHTTP_PATH: &str = "/api/v1/stream";
+pub(super) const CRYPTO_ENCODING: &str = "aes-256-gcm";
+pub(super) const MAX_FRAME_SIZE_HEADER: &str = "X-Proxlet-Max-Frame-Size";
+pub(super) const NONCE_HEADER: &str = "X-Proxlet-Nonce";
+pub(super) const SALT_HEADER: &str = "X-Proxlet-Salt";
 const MAX_REMEMBERED_NONCES: usize = 4096;
 
-type NonceLru = Mutex<(VecDeque<[u8; SALT_SIZE]>, HashSet<[u8; SALT_SIZE]>)>;
+type NonceWindow = Mutex<(HashSet<[u8; SALT_SIZE]>, HashSet<[u8; SALT_SIZE]>)>;
 
 /// Recently seen client nonces used to reject replayed handshakes.
-static SEEN_NONCES: LazyLock<NonceLru> =
-    LazyLock::new(|| Mutex::new((VecDeque::new(), HashSet::new())));
+static SEEN_NONCES: LazyLock<NonceWindow> =
+    LazyLock::new(|| Mutex::new((HashSet::new(), HashSet::new())));
 
 /// Serve one inbound fakehttp tunnel from a downstream proxlet.
 ///
@@ -214,7 +217,18 @@ pub async fn serve(
                 .await?;
                 bail!("fakehttp client nonce was replayed")
             }
-            parse_authority(&authority)?
+            match parse_authority(&authority) {
+                Ok(target) => target,
+                Err(error) => {
+                    with_timeout(
+                        timeout,
+                        "fakehttp response",
+                        camouflage::write_not_found(&mut client),
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            }
         }
         None => {
             let authority = match std::str::from_utf8(&hello[HELLO_HEADER_SIZE..]) {
@@ -224,7 +238,13 @@ pub async fn serve(
                     return Ok(());
                 }
             };
-            parse_authority(authority)?
+            match parse_authority(authority) {
+                Ok(target) => target,
+                Err(error) => {
+                    let _ = camouflage::write_not_found(&mut client).await;
+                    return Err(error);
+                }
+            }
         }
     };
 
@@ -276,7 +296,7 @@ pub async fn serve(
         None => body,
     };
     // After the HTTP handshake, both directions become raw tunneled streams.
-    relay(body, remote).await?;
+    crate::connector::relay_with_idle(body, remote, connector.idle_timeout()).await?;
     Ok(())
 }
 
@@ -337,12 +357,12 @@ pub async fn connect(
         if aes_secret.is_none() {
             bail!(
                 "fakehttp upstream rejected tunnel: {}; the client has no AES secret",
-                response.status
+                response.status_line()
             );
         }
         bail!(
             "fakehttp upstream rejected tunnel: {}; the client requested encryption",
-            response.status
+            response.status_line()
         );
     }
     if response.has_body() {
@@ -467,7 +487,7 @@ fn format_hex_size(size: usize, buffer: &mut [u8; 20]) -> &mut [u8] {
 /// This function does not return errors.
 fn handshake_aad(host: &str, frame_size: usize, encrypted: bool) -> Vec<u8> {
     let mut aad = Vec::with_capacity(host.len() + 32);
-    aad.extend_from_slice(b"proxlet fakehttp v2");
+    aad.extend_from_slice(b"proxlet fakehttp v3");
     aad.push(0);
     aad.extend_from_slice(host.as_bytes());
     aad.push(0);
@@ -512,17 +532,12 @@ fn is_replayed_nonce(nonce: &[u8; SALT_SIZE]) -> bool {
     let mut guard = SEEN_NONCES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !guard.1.insert(*nonce) {
+    if guard.0.contains(nonce) || guard.1.contains(nonce) {
         return true;
     }
-    guard.0.push_back(*nonce);
-    while guard.0.len() > MAX_REMEMBERED_NONCES {
-        match guard.0.pop_front() {
-            Some(evicted) => {
-                guard.1.remove(&evicted);
-            }
-            None => break,
-        }
+    guard.0.insert(*nonce);
+    if guard.0.len() > MAX_REMEMBERED_NONCES {
+        guard.1 = std::mem::take(&mut guard.0);
     }
     false
 }
@@ -630,411 +645,9 @@ async fn read_hello_chunk(stream: &mut BoxStream) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
-#[derive(Debug)]
-/// Parsed inbound fakehttp HTTP request.
-struct Request {
-    headers: Vec<(String, String)>,
-}
-
-impl Request {
-    /// Parse a fakehttp HTTP request header.
-    ///
-    /// # Parameters
-    ///
-    /// * `bytes` - Header bytes ending in CRLFCRLF.
-    ///
-    /// # Returns
-    ///
-    /// Returns a parsed [`Request`] for POST requests on the fixed stream
-    /// path.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the header is not UTF-8, lacks a valid request
-    /// line, uses another method or path, or contains malformed header lines.
-    fn parse(bytes: &[u8]) -> Result<Self> {
-        let text = std::str::from_utf8(bytes)?;
-        let mut lines = text.trim_end_matches("\r\n\r\n").split("\r\n");
-        let request_line = lines
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("fakehttp request has no request line"))?;
-        let mut components = request_line.split_whitespace();
-        let method = components.next().unwrap_or_default();
-        let path = components.next().unwrap_or_default();
-        let version = components.next().unwrap_or_default();
-        if !method.eq_ignore_ascii_case("POST")
-            || path != FAKEHTTP_PATH
-            || !version.starts_with("HTTP/")
-        {
-            bail!("invalid fakehttp request line")
-        }
-        let mut headers = Vec::new();
-        for line in lines {
-            let (name, value) = line
-                .split_once(':')
-                .ok_or_else(|| anyhow::anyhow!("invalid fakehttp header line"))?;
-            headers.push((name.trim().to_owned(), value.trim().to_owned()));
-        }
-        Ok(Self { headers })
-    }
-
-    /// Return the Host header value.
-    ///
-    /// # Parameters
-    ///
-    /// * `self` - Parsed fakehttp request.
-    ///
-    /// # Returns
-    ///
-    /// Returns the Host header value, or an empty string when absent.
-    ///
-    /// # Errors
-    ///
-    /// This function does not return errors.
-    fn host(&self) -> &str {
-        self.headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("Host"))
-            .map(|(_, value)| value.as_str())
-            .unwrap_or_default()
-    }
-
-    /// Decode the client nonce from the request header.
-    ///
-    /// # Parameters
-    ///
-    /// * `self` - Parsed fakehttp request.
-    ///
-    /// # Returns
-    ///
-    /// Returns the decoded 128-bit client nonce.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the header is missing, malformed, or not 16
-    /// bytes after decoding.
-    fn nonce(&self) -> Result<[u8; SALT_SIZE]> {
-        let value = self
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(NONCE_HEADER))
-            .map(|(_, value)| value)
-            .ok_or_else(|| anyhow::anyhow!("fakehttp request is missing {NONCE_HEADER}"))?;
-        let decoded = URL_SAFE_NO_PAD.decode(value)?;
-        decoded
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("fakehttp client nonce must be 16 bytes"))
-    }
-
-    /// Check whether the request asks for AES-256-GCM payload encoding.
-    ///
-    /// # Parameters
-    ///
-    /// * `self` - Parsed fakehttp request.
-    ///
-    /// # Returns
-    ///
-    /// Returns `true` when `Content-Encoding` matches the fakehttp crypto
-    /// value.
-    ///
-    /// # Errors
-    ///
-    /// This function does not return errors.
-    fn wants_crypto(&self) -> bool {
-        self.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("Content-Encoding")
-                && value.eq_ignore_ascii_case(CRYPTO_ENCODING)
-        })
-    }
-
-    /// Parse the requested fakehttp frame size header.
-    ///
-    /// # Parameters
-    ///
-    /// * `self` - Parsed fakehttp request.
-    ///
-    /// # Returns
-    ///
-    /// Returns the requested frame size when present.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the frame size header is not numeric or is
-    /// outside the supported range.
-    fn max_frame_size(&self) -> Result<Option<usize>> {
-        parse_max_frame_size_header(&self.headers)
-    }
-}
-
-#[derive(Debug)]
-/// Parsed upstream fakehttp HTTP response.
-struct Response {
-    status: String,
-    headers: Vec<(String, String)>,
-}
-
-impl Response {
-    /// Parse a fakehttp HTTP response header.
-    ///
-    /// # Parameters
-    ///
-    /// * `bytes` - Header bytes ending in CRLFCRLF.
-    ///
-    /// # Returns
-    ///
-    /// Returns a parsed [`Response`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the response is not UTF-8, lacks a status line,
-    /// or contains malformed header lines.
-    fn parse(bytes: &[u8]) -> Result<Self> {
-        let text = std::str::from_utf8(bytes)?;
-        let mut lines = text.trim_end_matches("\r\n\r\n").split("\r\n");
-        let status = lines
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("fakehttp response has no status line"))?;
-        let mut headers = Vec::new();
-        for line in lines {
-            let (name, value) = line
-                .split_once(':')
-                .ok_or_else(|| anyhow::anyhow!("invalid fakehttp response header line"))?;
-            headers.push((name.trim().to_owned(), value.trim().to_owned()));
-        }
-        Ok(Self {
-            status: status.to_owned(),
-            headers,
-        })
-    }
-
-    /// Parse the numeric status code from the status line.
-    ///
-    /// # Parameters
-    ///
-    /// * `self` - Parsed fakehttp response.
-    ///
-    /// # Returns
-    ///
-    /// Returns the three-digit status code.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the status line is not a valid HTTP status line.
-    fn status_code(&self) -> Result<u16> {
-        let mut parts = self.status.split(' ');
-        let version = parts.next().unwrap_or_default();
-        if !version.starts_with("HTTP/") {
-            bail!("invalid fakehttp response status line");
-        }
-        let code = parts
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("fakehttp response status line has no code"))?;
-        code.parse::<u16>()
-            .with_context(|| format!("invalid fakehttp response status code: {code}"))
-    }
-
-    /// Check whether the response declares a non-empty body.
-    ///
-    /// # Parameters
-    ///
-    /// * `self` - Parsed fakehttp response.
-    ///
-    /// # Returns
-    ///
-    /// Returns `true` when `Content-Length` is greater than zero. A chunked
-    /// tunnel body is expected and does not count.
-    ///
-    /// # Errors
-    ///
-    /// This function does not return errors.
-    fn has_body(&self) -> bool {
-        self.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("Content-Length")
-                && value.trim().parse::<usize>().is_ok_and(|length| length > 0)
-        })
-    }
-
-    /// Parse the negotiated fakehttp frame size header.
-    ///
-    /// # Parameters
-    ///
-    /// * `self` - Parsed fakehttp response.
-    ///
-    /// # Returns
-    ///
-    /// Returns the negotiated frame size when present.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the frame size header is not numeric or is
-    /// outside the supported range.
-    fn max_frame_size(&self) -> Result<Option<usize>> {
-        parse_max_frame_size_header(&self.headers)
-    }
-
-    /// Decode the server salt from the response header.
-    ///
-    /// # Parameters
-    ///
-    /// * `self` - Parsed fakehttp response.
-    ///
-    /// # Returns
-    ///
-    /// Returns the decoded 128-bit server salt.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the header is missing, malformed, or not 16
-    /// bytes after decoding.
-    fn salt(&self) -> Result<[u8; SALT_SIZE]> {
-        let value = self
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(SALT_HEADER))
-            .map(|(_, value)| value)
-            .ok_or_else(|| anyhow::anyhow!("fakehttp response is missing {SALT_HEADER}"))?;
-        let decoded = URL_SAFE_NO_PAD.decode(value)?;
-        decoded
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("fakehttp server salt must be 16 bytes"))
-    }
-}
-
-/// Parse a fakehttp frame-size header from an HTTP header list.
-///
-/// # Parameters
-///
-/// * `headers` - Parsed HTTP header pairs.
-///
-/// # Returns
-///
-/// Returns the frame size when the header is present.
-///
-/// # Errors
-///
-/// Returns an error when the header value is invalid.
-fn parse_max_frame_size_header(headers: &[(String, String)]) -> Result<Option<usize>> {
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(MAX_FRAME_SIZE_HEADER))
-        .map(|(_, value)| parse_max_frame_size(value))
-        .transpose()
-}
-
-/// Parse a frame-size header value in bytes.
-///
-/// # Parameters
-///
-/// * `value` - Header value to parse.
-///
-/// # Returns
-///
-/// Returns the parsed frame size in bytes.
-///
-/// # Errors
-///
-/// Returns an error when `value` is not numeric or is outside the supported
-/// range.
-fn parse_max_frame_size(value: &str) -> Result<usize> {
-    let size = value.parse::<usize>()?;
-    if !(8 * 1024..=MAX_SUPPORTED_FRAME_SIZE).contains(&size) {
-        bail!("fakehttp max frame size is out of range")
-    }
-    Ok(size)
-}
-
-/// Clamp a frame size into the supported fakehttp range.
-///
-/// # Parameters
-///
-/// * `size` - Requested frame size in bytes.
-///
-/// # Returns
-///
-/// Returns a frame size between 8 KiB and 64 KiB.
-///
-/// # Errors
-///
-/// This function does not return errors.
-fn normalize_max_frame_size(size: usize) -> usize {
-    size.clamp(8 * 1024, MAX_SUPPORTED_FRAME_SIZE)
-}
-
-/// Parse an HTTP authority into a target.
-///
-/// # Parameters
-///
-/// * `authority` - Authority string in `host:port` or `[ipv6]:port` form.
-///
-/// # Returns
-///
-/// Returns the parsed target.
-///
-/// # Errors
-///
-/// Returns an error when the authority contains a control character, is
-/// malformed, or lacks a port. Control-character errors do not include the
-/// authority.
-fn parse_authority(authority: &str) -> Result<Target> {
-    Target::reject_control_chars(authority)?;
-    if authority.starts_with('[') {
-        let closing = authority
-            .find(']')
-            .ok_or_else(|| anyhow::anyhow!("invalid bracketed IPv6 fakehttp target"))?;
-        let host = &authority[1..closing];
-        let port = authority
-            .get(closing + 1..)
-            .and_then(|suffix| suffix.strip_prefix(':'))
-            .ok_or_else(|| anyhow::anyhow!("fakehttp target is missing a port"))?
-            .parse()?;
-        return Ok(Target::new(host, port));
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && !host.contains(':') => {
-            Ok(Target::new(host, port.parse()?))
-        }
-        _ => bail!("fakehttp target must be host:port"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_stream_request_headers() {
-        let nonce = URL_SAFE_NO_PAD.encode([7_u8; SALT_SIZE]);
-        let request = Request::parse(
-            format!(
-                "POST {FAKEHTTP_PATH} HTTP/1.1\r\n\
-                 Host: proxy.example:8080\r\n\
-                 Content-Encoding: {CRYPTO_ENCODING}\r\n\
-                 {NONCE_HEADER}: {nonce}\r\n\
-                 {MAX_FRAME_SIZE_HEADER}: 16384\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .expect("request");
-
-        assert_eq!(request.host(), "proxy.example:8080");
-        assert_eq!(request.nonce().expect("nonce"), [7_u8; SALT_SIZE]);
-        assert_eq!(request.max_frame_size().expect("size"), Some(16 * 1024));
-        assert!(request.wants_crypto());
-    }
-
-    #[test]
-    fn rejects_origin_form_scanner_probe() {
-        assert!(Request::parse(b"GET / HTTP/1.0\r\n\r\n").is_err());
-    }
-
-    #[test]
-    fn rejects_requests_without_frame_size_header() {
-        let request =
-            Request::parse(format!("POST {FAKEHTTP_PATH} HTTP/1.1\r\nHost: h\r\n\r\n").as_bytes())
-                .expect("request");
-
-        assert_eq!(request.max_frame_size().expect("size"), None);
-    }
 
     #[test]
     fn hello_frame_binds_target_to_handshake_transcript() {
@@ -1060,26 +673,5 @@ mod tests {
         assert!(!is_replayed_nonce(&first));
         assert!(is_replayed_nonce(&first));
         assert!(!is_replayed_nonce(&second));
-    }
-
-    #[test]
-    fn response_status_and_body_checks() {
-        let response =
-            Response::parse(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").expect("response");
-
-        assert_eq!(response.status_code().expect("code"), 200);
-        assert!(!response.has_body());
-
-        let with_body =
-            Response::parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n").expect("response");
-        assert!(with_body.has_body());
-    }
-
-    #[test]
-    fn rejects_control_characters_in_target_authority() {
-        let error = parse_authority("example.com\r\nX-Injected: 1:80").expect_err("control");
-        let text = error.to_string();
-        assert!(text.contains("control character"), "{text}");
-        assert!(!text.contains("X-Injected"), "{text}");
     }
 }

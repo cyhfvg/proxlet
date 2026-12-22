@@ -48,6 +48,9 @@ async fn start_mixed() -> RunningProxlet {
         log_file: None,
         pid_file: None,
         connect_timeout: 3,
+        max_connections: 1024,
+        idle_timeout: 0,
+        mcp: false,
     };
     let task = tokio::spawn(async move {
         proxlet::run(cli).await.expect("mixed listener");

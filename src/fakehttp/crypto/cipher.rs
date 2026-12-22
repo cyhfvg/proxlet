@@ -1,24 +1,27 @@
 //! Directional AES-GCM cipher state for fakehttp frames.
 //!
-//! v2 handshake derivation: the client picks a random 16-byte nonce, the
+//! v3 handshake derivation: the client picks a random 16-byte nonce, the
 //! server answers with a random 16-byte salt, and every cipher key/nonce is
-//! derived from `(secret, client_nonce, server_salt, direction, purpose)`.
-//! The handshake frame uses a client-nonce-only cipher so the client can
-//! transmit the encrypted target before the server salt exists.
+//! derived with HKDF-SHA256 from `(secret, client_nonce, server_salt,
+//! direction, purpose)`. The handshake frame uses a client-nonce-only cipher
+//! so the client can transmit the encrypted target before the server salt
+//! exists.
 
 use std::io;
 
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, Tag};
 use anyhow::{Context as _, Result};
-use sha2::{Digest, Sha256};
+use hkdf::Hkdf;
+use sha2::Sha256;
 
 use crate::fakehttp::SALT_SIZE;
 
 const NONCE_SIZE: usize = 12;
 const KEY_SIZE: usize = 32;
-const LABEL_HANDSHAKE: &[u8] = b"proxlet fakehttp v2 handshake\0";
-const LABEL_TRAFFIC: &[u8] = b"proxlet fakehttp v2 traffic\0";
+const LABEL_HANDSHAKE: &[u8] = b"proxlet fakehttp v3 handshake\0";
+const LABEL_TRAFFIC: &[u8] = b"proxlet fakehttp v3 traffic\0";
+const HKDF_SALT: &[u8] = b"proxlet fakehttp v3";
 const LABEL_KEY: &[u8] = b"\0key";
 const LABEL_NONCE: &[u8] = b"\0nonce";
 
@@ -214,7 +217,7 @@ fn derive_nonce(secret: &str, parts: &[&[u8]]) -> [u8; NONCE_SIZE] {
     nonce
 }
 
-/// Hash derivation parts, a purpose suffix, and the secret together.
+/// Expand derivation parts and a purpose suffix from the shared secret.
 ///
 /// # Parameters
 ///
@@ -223,18 +226,21 @@ fn derive_nonce(secret: &str, parts: &[&[u8]]) -> [u8; NONCE_SIZE] {
 /// * `suffix` - Purpose label separating key and nonce derivation.
 ///
 /// # Returns
-/// Returns the SHA-256 digest of the concatenated inputs.
+/// Returns 32 HKDF-SHA256 output bytes.
 ///
 /// # Errors
-/// This function does not return errors.
+/// This function does not return errors. HKDF expand of 32 bytes cannot fail.
 fn derive_digest(secret: &str, parts: &[&[u8]], suffix: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+    let hkdf = Hkdf::<Sha256>::new(Some(HKDF_SALT), secret.as_bytes());
+    let mut info = Vec::new();
     for part in parts {
-        hasher.update(part);
+        info.extend_from_slice(part);
     }
-    hasher.update(suffix);
-    hasher.update(secret.as_bytes());
-    hasher.finalize().into()
+    info.extend_from_slice(suffix);
+    let mut output = [0_u8; 32];
+    hkdf.expand(&info, &mut output)
+        .expect("HKDF-SHA256 expand of 32 bytes");
+    output
 }
 
 #[cfg(test)]
