@@ -1,9 +1,11 @@
 //! Bidirectional tunnel copy, with an optional idle timeout.
 
 use std::io;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::Instant;
 
 use super::BoxStream;
 
@@ -60,11 +62,14 @@ pub async fn relay_with_idle(
         None => tokio::io::copy_bidirectional(&mut client, &mut remote)
             .await
             .map(|_| ()),
-        Some(idle) => copy_bidirectional_idle(&mut client, &mut remote, idle).await,
+        Some(idle) => copy_bidirectional_idle(client, remote, idle).await,
     }
 }
 
 /// Copy in both directions until EOF or an idle deadline.
+///
+/// Each direction runs as its own copy so a slow write cannot stall the
+/// reverse path. Shared activity time resets the idle deadline.
 ///
 /// # Parameters
 ///
@@ -79,115 +84,143 @@ pub async fn relay_with_idle(
 /// # Errors
 ///
 /// Returns I/O errors, or `TimedOut` when no byte moves for `idle`.
-async fn copy_bidirectional_idle<L, R>(
-    left: &mut L,
-    right: &mut R,
+async fn copy_bidirectional_idle(
+    left: BoxStream,
+    right: BoxStream,
     idle: Duration,
-) -> io::Result<()>
-where
-    L: AsyncRead + AsyncWrite + Unpin,
-    R: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut left_buf = [0_u8; 8192];
-    let mut right_buf = [0_u8; 8192];
-    let mut left_read_done = false;
-    let mut right_read_done = false;
-    let mut left_shutdown = false;
-    let mut right_shutdown = false;
-    loop {
-        if left_read_done && right_read_done {
-            return Ok(());
+) -> io::Result<()> {
+    let (left_read, left_write) = tokio::io::split(left);
+    let (right_read, right_write) = tokio::io::split(right);
+    let activity = Arc::new(Mutex::new(Instant::now()));
+    let forward = copy_one_way(left_read, right_write, Arc::clone(&activity));
+    let reverse = copy_one_way(right_read, left_write, Arc::clone(&activity));
+    tokio::select! {
+        result = async { tokio::try_join!(forward, reverse) } => {
+            result?;
+            Ok(())
         }
-        tokio::select! {
-            result = left.read(&mut left_buf), if !left_read_done => {
-                let read = result?;
-                if read == 0 {
-                    left_read_done = true;
-                    if !right_shutdown {
-                        idle_shutdown(right, idle).await?;
-                        right_shutdown = true;
-                    }
-                } else {
-                    idle_write(right, &left_buf[..read], idle).await?;
-                }
-            }
-            result = right.read(&mut right_buf), if !right_read_done => {
-                let read = result?;
-                if read == 0 {
-                    right_read_done = true;
-                    if !left_shutdown {
-                        idle_shutdown(left, idle).await?;
-                        left_shutdown = true;
-                    }
-                } else {
-                    idle_write(left, &right_buf[..read], idle).await?;
-                }
-            }
-            _ = tokio::time::sleep(idle) => {
-                return Err(idle_timeout_error());
-            }
-        }
+        () = wait_for_idle(activity, idle) => Err(idle_timeout_error()),
     }
 }
 
-/// Write and flush `bytes`, failing when the peer stops reading for `idle`.
+/// Copy one direction until EOF, recording relay activity.
 ///
 /// # Parameters
 ///
-/// * `stream` - Destination stream.
-/// * `bytes` - Bytes to write.
-/// * `idle` - Maximum time allowed for the write and flush.
+/// * `reader` - Source half.
+/// * `writer` - Destination half.
+/// * `activity` - Shared timestamp of the last successful read or write.
 ///
 /// # Returns
 ///
-/// Returns `Ok(())` after the bytes are flushed.
+/// Returns `Ok(())` after EOF is copied and the destination is shut down.
 ///
 /// # Errors
 ///
-/// Returns I/O errors, or `TimedOut` when no write or flush progress happens
-/// for `idle`. A partial write resets the deadline.
-async fn idle_write<W>(stream: &mut W, mut bytes: &[u8], idle: Duration) -> io::Result<()>
+/// Returns I/O errors from the source or destination, or `WriteZero` when a
+/// write accepts no bytes.
+async fn copy_one_way<R, W>(
+    mut reader: R,
+    mut writer: W,
+    activity: Arc<Mutex<Instant>>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = [0_u8; 8192];
+    loop {
+        let read = reader.read(&mut buf).await?;
+        touch_activity(&activity);
+        if read == 0 {
+            writer.shutdown().await?;
+            touch_activity(&activity);
+            return Ok(());
+        }
+        write_all_progress(&mut writer, &buf[..read], &activity).await?;
+        writer.flush().await?;
+        touch_activity(&activity);
+    }
+}
+
+/// Write `bytes`, recording activity after every partial write.
+///
+/// # Parameters
+///
+/// * `writer` - Destination half.
+/// * `bytes` - Bytes to write.
+/// * `activity` - Shared timestamp of the last successful read or write.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after every byte is accepted.
+///
+/// # Errors
+///
+/// Returns I/O errors from the destination, or `WriteZero` when a write
+/// accepts no bytes.
+async fn write_all_progress<W>(
+    writer: &mut W,
+    mut bytes: &[u8],
+    activity: &Mutex<Instant>,
+) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
     while !bytes.is_empty() {
-        let written = tokio::time::timeout(idle, stream.write(bytes))
-            .await
-            .map_err(|_| idle_timeout_error())??;
+        let written = writer.write(bytes).await?;
         if written == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "tunnel write returned zero",
             ));
         }
+        touch_activity(activity);
         bytes = &bytes[written..];
     }
-    tokio::time::timeout(idle, stream.flush())
-        .await
-        .map_err(|_| idle_timeout_error())?
+    Ok(())
 }
 
-/// Shut down `stream`, failing when the shutdown does not finish in `idle`.
+/// Wait until the tunnel has been silent for `idle`.
 ///
 /// # Parameters
 ///
-/// * `stream` - Stream to shut down.
-/// * `idle` - Maximum time allowed for the shutdown.
+/// * `activity` - Shared timestamp of the last successful read or write.
+/// * `idle` - Maximum silence allowed.
 ///
 /// # Returns
 ///
-/// Returns `Ok(())` after shutdown completes.
+/// Returns after the idle deadline passes with no newer activity.
 ///
 /// # Errors
 ///
-/// Returns I/O errors, or `TimedOut` when shutdown does not finish in `idle`.
-async fn idle_shutdown<W>(stream: &mut W, idle: Duration) -> io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    tokio::time::timeout(idle, stream.shutdown())
-        .await
-        .map_err(|_| idle_timeout_error())?
+/// This function does not return errors.
+async fn wait_for_idle(activity: Arc<Mutex<Instant>>, idle: Duration) {
+    loop {
+        let last = *activity.lock().expect("idle activity clock");
+        tokio::time::sleep_until(last + idle).await;
+        let latest = *activity.lock().expect("idle activity clock");
+        if latest == last {
+            return;
+        }
+    }
+}
+
+/// Record that the tunnel just moved bytes.
+///
+/// # Parameters
+///
+/// * `activity` - Shared timestamp of the last successful read or write.
+///
+/// # Returns
+///
+/// This function does not return a value.
+///
+/// # Errors
+///
+/// This function does not return errors.
+fn touch_activity(activity: &Mutex<Instant>) {
+    *activity.lock().expect("idle activity clock") = Instant::now();
 }
 
 /// Build the idle-timeout I/O error.
@@ -205,4 +238,116 @@ where
 /// This function does not return errors.
 fn idle_timeout_error() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "tunnel idle timeout")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    /// Copy both directions through an idle-timed relay.
+    ///
+    /// # Parameters
+    ///
+    /// This function takes no parameters.
+    ///
+    /// # Returns
+    ///
+    /// This function does not return a value.
+    ///
+    /// # Errors
+    ///
+    /// Panics when the relay drops or rewrites tunnel bytes.
+    #[tokio::test]
+    async fn idle_relay_copies_both_directions() {
+        let (mut client, proxy_client) = duplex(1024);
+        let (proxy_remote, mut server) = duplex(1024);
+        let relay = tokio::spawn(relay_with_idle(
+            Box::new(proxy_client),
+            Box::new(proxy_remote),
+            Some(Duration::from_secs(2)),
+        ));
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0_u8; 4];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        server.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        drop(client);
+        drop(server);
+        relay.await.unwrap().unwrap();
+    }
+
+    /// Fail an idle relay when both peers stay silent.
+    ///
+    /// # Parameters
+    ///
+    /// This function takes no parameters.
+    ///
+    /// # Returns
+    ///
+    /// This function does not return a value.
+    ///
+    /// # Errors
+    ///
+    /// Panics when a silent tunnel does not time out.
+    #[tokio::test]
+    async fn idle_relay_times_out_when_silent() {
+        let (_client, proxy_client) = duplex(64);
+        let (proxy_remote, _server) = duplex(64);
+        let error = relay_with_idle(
+            Box::new(proxy_client),
+            Box::new(proxy_remote),
+            Some(Duration::from_millis(50)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Keep reverse traffic moving while the forward write is blocked.
+    ///
+    /// # Parameters
+    ///
+    /// This function takes no parameters.
+    ///
+    /// # Returns
+    ///
+    /// This function does not return a value.
+    ///
+    /// # Errors
+    ///
+    /// Panics when reverse bytes stall behind a blocked forward write.
+    #[tokio::test]
+    async fn slow_write_does_not_block_reverse_traffic() {
+        let (client, proxy_client) = duplex(64);
+        let (proxy_remote, server) = duplex(64);
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        let (mut server_read, mut server_write) = tokio::io::split(server);
+        let relay = tokio::spawn(relay_with_idle(
+            Box::new(proxy_client),
+            Box::new(proxy_remote),
+            Some(Duration::from_secs(5)),
+        ));
+        let writer = tokio::spawn(async move { client_write.write_all(&[7_u8; 4096]).await });
+        server_write.write_all(b"pong").await.unwrap();
+        let mut buf = [0_u8; 4];
+        tokio::time::timeout(Duration::from_secs(1), client_read.read_exact(&mut buf))
+            .await
+            .expect("reverse traffic stalled behind a blocked write")
+            .unwrap();
+        assert_eq!(&buf, b"pong");
+        let mut sink = vec![0_u8; 4096];
+        server_read.read_exact(&mut sink).await.unwrap();
+        writer.await.unwrap().unwrap();
+        drop(client_read);
+        drop(server_read);
+        drop(server_write);
+        tokio::time::timeout(Duration::from_secs(1), relay)
+            .await
+            .expect("relay did not finish")
+            .unwrap()
+            .unwrap();
+    }
 }

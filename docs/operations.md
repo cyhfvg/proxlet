@@ -9,7 +9,8 @@ Last updated: 2026-12-22
   `rejected`.
 - `--idle-timeout <SECS>` closes an established tunnel after that many
   seconds with no relayed bytes. A partial write resets the deadline.
-  The default `0` leaves tunnels unbounded.
+  Each direction copies independently, so a slow write does not pause
+  reverse traffic. The default `0` leaves tunnels unbounded.
 - `--connect-timeout <SECS>` still bounds DNS, dials, and handshakes only.
 
 ## Shutdown

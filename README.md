@@ -15,7 +15,7 @@ proxy endpoint and optionally routing traffic through an upstream proxy.
 - Runs in the background with a built-in daemon option.
 - Keeps accepting after transient listener errors instead of exiting.
 - Bounds DNS, TCP dials, and handshakes with `--connect-timeout` (default 10 seconds). A slow address does not use the whole timeout before the next address is dialed; the next one starts after 250ms, or sooner if the current attempt fails.
-- Caps concurrent clients with `--max-connections` (default 1024). `--idle-timeout` can close a silent tunnel; the default `0` leaves tunnels unbounded.
+- Caps concurrent clients with `--max-connections` (default 1024). `--idle-timeout` can close a silent tunnel; the default `0` leaves tunnels unbounded. A slow write on one side does not pause reverse traffic.
 - Stops accepting on SIGINT or SIGTERM and drains in-flight connections.
 - Serves an MCP stdio interface with `--mcp`.
 - Enables `TCP_NODELAY` on accepted client sockets and outbound TCP connections.

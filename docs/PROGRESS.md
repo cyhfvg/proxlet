@@ -160,7 +160,8 @@ Last updated: 2026-12-22
 - `--max-connections` caps concurrent clients (default 1024). Extra accepts
   are closed and logged as `rejected`.
 - `--idle-timeout` closes an established tunnel after that many silent
-  seconds. The default `0` keeps tunnels unbounded.
+  seconds. Each direction copies independently, so a slow write does not
+  pause reverse traffic. The default `0` keeps tunnels unbounded.
 - SIGINT, and SIGTERM on Unix, stop accepting and drain in-flight work for
   up to `--connect-timeout` seconds.
 - HTTP absolute-form schemes are matched without regard to ASCII case.
