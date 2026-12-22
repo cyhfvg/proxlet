@@ -6,12 +6,17 @@
 # workflow run, and saves job logs. Success means the Linux build compiled.
 #
 # Required environment: GITEA_URL, GITEA_USER, GITEA_TOKEN
+# Project defaults: scripts/ci.env (override with CI_ENV_FILE).
+# Job logs are one file per process. A path that already exists is not truncated.
 # Example: scripts/linux_ci_loop.sh
 set -Eeuo pipefail
 
 readonly SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+
+# shellcheck disable=SC1091
+. "${SCRIPT_DIR}/ci_log.sh"
 
 TMP_FILES=()
 CREDENTIAL_HELPER=""
@@ -44,15 +49,19 @@ Required environment:
   GITEA_TOKEN   Personal access token with push and Actions read access.
 
 Optional environment:
-  GITEA_REPO           Repository name (default: proxlet-ci).
+  CI_ENV_FILE            Env file to load before reading variables
+                         (default: scripts/ci.env if present).
+  GITEA_REPO             Repository name (default: proxlet-ci).
   LINUX_CI_BRANCH        Snapshot branch (default: ci/snapshot-linux).
   LINUX_CI_WORKFLOW_NAME Run name to wait for (default: Linux Build).
   LINUX_CI_WORKFLOW_FILE Workflow file to wait for (default: linux-build.yml).
   LINUX_CI_CACHE_DIR     Throwaway git cache outside the project tree
-                       (default: ~/.cache/proxlet-linux-ci).
-  LINUX_CI_LOG_FILE      Job log path (default: /tmp/linux-ci.log).
-  POLL_INTERVAL        Seconds between polls (default: 5).
-  MAX_WAIT_SECONDS     Give up after this many seconds (default: 1800).
+                         (default: ~/.cache/proxlet-linux-ci).
+  LINUX_CI_LOG_FILE      Job log path (default:
+                         /tmp/proxlet-linux-ci-<UTC yyyymmddThhmmssZ>-<pid>.log).
+                         An existing file is not truncated; a sibling path is used.
+  POLL_INTERVAL          Seconds between polls (default: 5).
+  MAX_WAIT_SECONDS       Give up after this many seconds (default: 1800).
 
 Exit codes:
   0  The run's Linux build succeeded.
@@ -631,7 +640,7 @@ prepare_cache() {
 }
 
 main() {
-    local cache manifest poll_rc
+    local cache manifest poll_rc preferred_log claimed_log
     umask 077
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
@@ -648,11 +657,13 @@ main() {
     trap 'on_error "${LINENO}"' ERR
     trap cleanup EXIT
 
+    load_ci_env "${SCRIPT_DIR}" || die "failed to load CI env"
+
     GITEA_REPO="${GITEA_REPO:-proxlet-ci}"
     BRANCH_NAME="${LINUX_CI_BRANCH:-ci/snapshot-linux}"
     WORKFLOW_NAME="${LINUX_CI_WORKFLOW_NAME:-Linux Build}"
     WORKFLOW_FILE="${LINUX_CI_WORKFLOW_FILE:-linux-build.yml}"
-    LOG_FILE="${LINUX_CI_LOG_FILE:-/tmp/linux-ci.log}"
+    preferred_log="${LINUX_CI_LOG_FILE:-/tmp/proxlet-linux-ci-$(date -u '+%Y%m%dT%H%M%SZ')-$$.log}"
     LINUX_CI_CACHE_DIR="${LINUX_CI_CACHE_DIR:-${HOME}/.cache/proxlet-linux-ci}"
     POLL_INTERVAL="${POLL_INTERVAL:-5}"
     MAX_WAIT_SECONDS="${MAX_WAIT_SECONDS:-1800}"
@@ -677,6 +688,9 @@ main() {
     esac
     require_uint POLL_INTERVAL "${POLL_INTERVAL}"
     require_uint MAX_WAIT_SECONDS "${MAX_WAIT_SECONDS}"
+    claimed_log="$(claim_log_file "${preferred_log}")" || die "failed to create log file"
+    LOG_FILE="${claimed_log}"
+    log "job log: ${LOG_FILE}"
     export GITEA_USER GITEA_TOKEN
 
     require_command git

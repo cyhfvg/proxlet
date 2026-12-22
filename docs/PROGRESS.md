@@ -1,6 +1,6 @@
 # proxlet Implementation Progress
 
-Last updated: 2026-12-22
+Last updated: 2026-12-23
 
 ## Implemented
 
@@ -182,3 +182,5 @@ Last updated: 2026-12-22
   1 MiB.
 - `--log-file` and `--pid-file` refuse a symlink and do not follow it.
 - Crate version is 0.3.1.
+- CI and release scripts load `scripts/ci.env` and write one log file per
+  process. An existing log path is not truncated. See [ci.md](ci.md).

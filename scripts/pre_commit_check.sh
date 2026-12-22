@@ -47,6 +47,7 @@ require_command() {
 
 main() {
     local format_mode="check"
+    local script
 
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
@@ -69,9 +70,9 @@ main() {
     [[ -f "${MANIFEST_PATH}" ]] || die "missing manifest: ${MANIFEST_PATH}"
 
     log "checking shell script syntax"
-    bash -n "${SCRIPT_DIR}/local_build.sh" "${SCRIPT_DIR}/pre_commit_check.sh" \
-        "${SCRIPT_DIR}/win_ci_loop.sh" "${SCRIPT_DIR}/linux_ci_loop.sh" \
-        "${PROJECT_ROOT}/create_cert_key.sh"
+    for script in "${SCRIPT_DIR}/"*.sh "${SCRIPT_DIR}/ci.env" "${PROJECT_ROOT}/create_cert_key.sh"; do
+        bash -n "${script}"
+    done
 
     if [[ "${format_mode}" == "write" ]]; then
         log "formatting Rust sources"

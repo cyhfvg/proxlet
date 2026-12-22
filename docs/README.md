@@ -7,5 +7,6 @@ Index of the in-tree docs. User-facing usage stays in the language READMEs.
 - [Implementation progress](PROGRESS.md)
 - [Remaining scope](TODO.md)
 - [Operations](operations.md)
+- [CI and release scripts](ci.md)
 - [Security notes](security.md)
 - [MCP interface](mcp.md)

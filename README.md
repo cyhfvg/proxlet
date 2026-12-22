@@ -41,6 +41,11 @@ cargo build --release
 
 The executable will be available at `target/release/proxlet`.
 
+Contributor builds use `scripts/local_build.sh`, `scripts/macos_ci.sh`, and
+`scripts/release_build.sh`. Windows and Linux snapshot runs use
+`scripts/win_ci_loop.sh` and `scripts/linux_ci_loop.sh`. Each process writes
+its own log file. See [docs/ci.md](docs/ci.md).
+
 ## Quick Start
 
 Start an HTTP proxy using the default address `127.0.0.1:1080`:

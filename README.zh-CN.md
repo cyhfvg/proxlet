@@ -40,6 +40,9 @@ cargo build --release
 
 构建后的可执行文件位于 `target/release/proxlet`。
 
+本机、macOS、Linux、Windows 的 CI 与 release 脚本在 `scripts/`。每次执行写
+自己的日志文件，并行运行不会互相覆盖。说明见 [docs/ci.md](docs/ci.md)。
+
 ## 快速开始
 
 使用默认地址 `127.0.0.1:1080` 启动 HTTP 代理：
