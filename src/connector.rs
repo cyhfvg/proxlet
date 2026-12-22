@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
@@ -22,6 +22,7 @@ use url::Url;
 use crate::fakehttp;
 
 mod protocol;
+mod relay;
 mod socks;
 mod ssh;
 mod upstream;
@@ -30,6 +31,8 @@ use protocol::establish_http_tunnel;
 use socks::open_socks5;
 use ssh::{SshSessions, cached_private_key, open_ssh_channel};
 use upstream::{SshAuthenticationMethod, Upstream, add_ca_certificates, parse_upstream};
+
+pub use relay::{relay, relay_with_idle};
 
 /// Async stream requirements shared by all proxlet transport implementations.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -747,129 +750,6 @@ pub(crate) fn enable_tcp_nodelay(stream: &TcpStream) -> Result<()> {
     stream
         .set_nodelay(true)
         .context("could not enable TCP_NODELAY")
-}
-
-/// Relay bytes bidirectionally between a client stream and a remote stream.
-///
-/// # Parameters
-///
-/// * `client` - Client-side stream.
-/// * `remote` - Remote target or upstream stream.
-///
-/// # Returns
-///
-/// Returns `Ok(())` after both directions finish copying. Buffered writes
-/// accepted before `relay` are flushed first so a later `copy_bidirectional`
-/// cannot leave them stranded in user space.
-///
-/// # Errors
-///
-/// Returns I/O errors from either stream.
-pub async fn relay(client: BoxStream, remote: BoxStream) -> io::Result<()> {
-    relay_with_idle(client, remote, None).await
-}
-
-/// Relay bytes bidirectionally and close the tunnel after an idle period.
-///
-/// # Parameters
-///
-/// * `client` - Client-side stream.
-/// * `remote` - Remote target or upstream stream.
-/// * `idle` - Idle deadline. `None` copies until both sides finish.
-///
-/// # Returns
-///
-/// Returns `Ok(())` after both directions finish copying.
-///
-/// # Errors
-///
-/// Returns I/O errors from either stream, or `TimedOut` when neither side
-/// transfers bytes for `idle`.
-///
-/// # Examples
-///
-/// ```ignore
-/// relay_with_idle(client, remote, connector.idle_timeout()).await?;
-/// ```
-pub async fn relay_with_idle(
-    mut client: BoxStream,
-    mut remote: BoxStream,
-    idle: Option<Duration>,
-) -> io::Result<()> {
-    client.flush().await?;
-    remote.flush().await?;
-    match idle {
-        None => tokio::io::copy_bidirectional(&mut client, &mut remote)
-            .await
-            .map(|_| ()),
-        Some(idle) => copy_bidirectional_idle(&mut client, &mut remote, idle).await,
-    }
-}
-
-/// Copy in both directions until EOF or an idle deadline.
-///
-/// # Parameters
-///
-/// * `left` - First stream.
-/// * `right` - Second stream.
-/// * `idle` - Maximum silence between successful reads or writes.
-///
-/// # Returns
-///
-/// Returns `Ok(())` after both directions finish.
-///
-/// # Errors
-///
-/// Returns I/O errors, or `TimedOut` when no byte moves for `idle`.
-async fn copy_bidirectional_idle<L, R>(
-    left: &mut L,
-    right: &mut R,
-    idle: Duration,
-) -> io::Result<()>
-where
-    L: AsyncRead + AsyncWrite + Unpin,
-    R: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut left_buf = [0_u8; 8192];
-    let mut right_buf = [0_u8; 8192];
-    let mut left_read_done = false;
-    let mut right_read_done = false;
-    let mut left_shutdown = false;
-    let mut right_shutdown = false;
-    loop {
-        if left_read_done && right_read_done {
-            return Ok(());
-        }
-        tokio::select! {
-            result = left.read(&mut left_buf), if !left_read_done => {
-                let read = result?;
-                if read == 0 {
-                    left_read_done = true;
-                    if !right_shutdown {
-                        right.shutdown().await?;
-                        right_shutdown = true;
-                    }
-                } else {
-                    right.write_all(&left_buf[..read]).await?;
-                }
-            }
-            result = right.read(&mut right_buf), if !right_read_done => {
-                let read = result?;
-                if read == 0 {
-                    right_read_done = true;
-                    if !left_shutdown {
-                        left.shutdown().await?;
-                        left_shutdown = true;
-                    }
-                } else {
-                    left.write_all(&right_buf[..read]).await?;
-                }
-            }
-            _ = tokio::time::sleep(idle) => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "tunnel idle timeout"));
-            }
-        }
-    }
 }
 
 #[cfg(test)]

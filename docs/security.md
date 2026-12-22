@@ -38,5 +38,5 @@ on networks where that trust decision is acceptable.
 ## HTTP forwarding
 
 Absolute-form schemes are matched without regard to ASCII case.
-`Content-Length` and chunked bodies are capped at 64 MiB, and one chunk
-is capped at 1 MiB.
+`Content-Length` and chunked bodies are capped at 64 MiB, one chunk
+is capped at 1 MiB, and chunked trailers are capped at 64 KiB.

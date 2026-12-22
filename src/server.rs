@@ -91,10 +91,11 @@ pub async fn run(cli: Cli) -> Result<()> {
 
     let connections = Arc::new(Semaphore::new(config.max_connections));
     let mut tasks = JoinSet::new();
+    let mut shutdown = spawn_shutdown_watch();
     loop {
         tokio::select! {
             biased;
-            _ = wait_for_shutdown() => {
+            _ = shutdown.changed() => {
                 log_line("proxlet: shutdown requested; draining connections");
                 break;
             }
@@ -160,6 +161,36 @@ pub async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// Start a task that watches SIGINT, and SIGTERM on Unix, for the process life.
+///
+/// # Parameters
+///
+/// This function takes no parameters.
+///
+/// # Returns
+///
+/// Returns a watch receiver that changes when a shutdown signal arrives.
+/// Listeners stay registered even when the accept loop is handling a client.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```ignore
+/// let mut shutdown = spawn_shutdown_watch();
+/// shutdown.changed().await?;
+/// ```
+fn spawn_shutdown_watch() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = tx.send(true);
+    });
+    rx
+}
+
 /// Wait for SIGINT, and on Unix also SIGTERM.
 ///
 /// # Parameters
@@ -172,15 +203,8 @@ pub async fn run(cli: Cli) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Signal registration failures are treated as a shutdown request so the
-/// process does not keep serving without a way to stop cleanly.
-///
-/// # Examples
-///
-/// ```ignore
-/// wait_for_shutdown().await;
-/// ```
-async fn wait_for_shutdown() {
+/// Signal registration failures fall back to SIGINT only.
+async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

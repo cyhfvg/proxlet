@@ -14,6 +14,8 @@ use super::{MAX_HEADER_SIZE, read_header};
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest accepted HTTP chunk payload.
 const MAX_CHUNK_BYTES: u64 = 1024 * 1024;
+/// Largest accepted chunked trailer block.
+const MAX_TRAILER_BYTES: u64 = 64 * 1024;
 
 const HOP_BY_HOP: &[&str] = &[
     "connection",
@@ -576,8 +578,13 @@ async fn forward_chunked_body(from: &mut BoxStream, to: &mut BoxStream) -> Resul
             bail!("HTTP message body exceeds {MAX_BODY_BYTES} bytes");
         }
         if size == 0 {
+            let mut trailers = 0_u64;
             loop {
                 let trailer = read_crlf_line(from).await?;
+                trailers = trailers.saturating_add(trailer.len() as u64);
+                if trailers > MAX_TRAILER_BYTES {
+                    bail!("HTTP trailers exceed {MAX_TRAILER_BYTES} bytes");
+                }
                 to.write_all(&trailer).await?;
                 if trailer == b"\r\n" {
                     return Ok(());
