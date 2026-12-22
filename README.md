@@ -334,7 +334,7 @@ Stop-Process -Id <PID> -Force
 | `--tls-key <FILE>` | Private key file for HTTPS mode |
 
 Run `proxlet --help` for the complete command-line reference. `proxlet --version`
-prints the crate version.
+prints the crate version. This tree is 0.3.1.
 
 See [docs/README.md](docs/README.md) for the documentation index.
 

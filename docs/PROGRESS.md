@@ -180,3 +180,4 @@ Last updated: 2026-12-22
   removes that directory when daemon startup returns.
 - `--mcp` rejects a header line longer than 8 KiB and a body larger than
   1 MiB.
+- Crate version is 0.3.1.
