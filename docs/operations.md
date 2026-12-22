@@ -27,7 +27,8 @@ The parent creates a private mode 0700 directory in the temp directory and
 passes the status file path to the child. The child creates that file
 exclusively with mode 0600 and refuses to follow a symlink. The parent
 accepts only a regular file owned by the same user, then deletes the file
-and directory after the child reports ready or fails.
+and directory after the child reports ready or fails. A failed start also
+removes that directory if spawn returns before the child is ready.
 
 ## MCP
 

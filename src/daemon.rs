@@ -44,7 +44,7 @@ static CHILD_REPORTED: AtomicBool = AtomicBool::new(false);
 ///
 /// Returns an error when configuration, file checks, process spawn, the
 /// readiness file, or binding fails. A failed start does not leave the child
-/// running.
+/// running or the private status directory behind.
 ///
 /// # Examples
 ///
@@ -54,14 +54,16 @@ static CHILD_REPORTED: AtomicBool = AtomicBool::new(false);
 pub fn spawn(cli: &Cli) -> Result<()> {
     crate::secret::warn_argv_secrets(&cli.visible_secret_flags());
     validate(cli)?;
+    let executable = current_executable()?;
+    let stdout = log_stdio(cli)?;
     let status = create_status_dir()?;
-    let mut command = Command::new(current_executable()?);
+    let mut command = Command::new(executable);
     command
         .args(background_args(cli))
         .env(CHILD_MARKER, "1")
         .env(STATUS_PATH_ENV, &status.file)
         .stdin(Stdio::null())
-        .stdout(log_stdio(cli)?)
+        .stdout(stdout)
         .stderr(Stdio::null());
     configure_detached_process(&mut command);
     #[cfg(windows)]
@@ -156,6 +158,31 @@ impl StatusDir {
     fn cleanup(&self) {
         let _ = std::fs::remove_file(&self.file);
         let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+impl Drop for StatusDir {
+    /// Remove the private status directory when spawn returns.
+    ///
+    /// # Parameters
+    ///
+    /// * `self` - Status directory created for one daemon start.
+    ///
+    /// # Returns
+    ///
+    /// This function does not return a value.
+    ///
+    /// # Errors
+    ///
+    /// Cleanup failures are ignored.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// drop(status);
+    /// ```
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }
 
@@ -912,5 +939,20 @@ mod tests {
             error.to_string().contains("readable by other users"),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod status_dir_tests {
+    use super::*;
+
+    #[test]
+    fn status_dir_is_removed_when_dropped() {
+        let status = create_status_dir().expect("status dir");
+        let dir = status.dir.clone();
+        let file = status.file.clone();
+        drop(status);
+        assert!(!file.exists());
+        assert!(!dir.exists());
     }
 }

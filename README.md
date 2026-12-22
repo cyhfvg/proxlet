@@ -234,7 +234,8 @@ IPv4 address or CIDR. A different IPv6 address still does not.
 Use `--daemon` to start `proxlet` without keeping the current terminal
 occupied. The parent returns only after the child is listening, then prints
 the listen address and PID. A failed start exits non-zero, prints the reason,
-and does not leave a listening process behind.
+and does not leave a listening process or a leftover status directory
+behind.
 
 `--log-file` and `--pid-file` both require `--daemon`. Without `--log-file`,
 child logs are discarded. The pid file is written only after the listener is
