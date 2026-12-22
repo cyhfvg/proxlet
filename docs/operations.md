@@ -8,7 +8,7 @@ Last updated: 2026-12-22
   `1024`. A client accepted after the cap is closed and logged as
   `rejected`.
 - `--idle-timeout <SECS>` closes an established tunnel after that many
-  seconds with no relayed bytes, including a write that cannot finish.
+  seconds with no relayed bytes. A partial write resets the deadline.
   The default `0` leaves tunnels unbounded.
 - `--connect-timeout <SECS>` still bounds DNS, dials, and handshakes only.
 

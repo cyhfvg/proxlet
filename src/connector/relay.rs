@@ -144,17 +144,27 @@ where
 ///
 /// # Errors
 ///
-/// Returns I/O errors, or `TimedOut` when the write does not finish in `idle`.
-async fn idle_write<W>(stream: &mut W, bytes: &[u8], idle: Duration) -> io::Result<()>
+/// Returns I/O errors, or `TimedOut` when no write or flush progress happens
+/// for `idle`. A partial write resets the deadline.
+async fn idle_write<W>(stream: &mut W, mut bytes: &[u8], idle: Duration) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    tokio::time::timeout(idle, async {
-        stream.write_all(bytes).await?;
-        stream.flush().await
-    })
-    .await
-    .map_err(|_| idle_timeout_error())?
+    while !bytes.is_empty() {
+        let written = tokio::time::timeout(idle, stream.write(bytes))
+            .await
+            .map_err(|_| idle_timeout_error())??;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "tunnel write returned zero",
+            ));
+        }
+        bytes = &bytes[written..];
+    }
+    tokio::time::timeout(idle, stream.flush())
+        .await
+        .map_err(|_| idle_timeout_error())?
 }
 
 /// Shut down `stream`, failing when the shutdown does not finish in `idle`.
