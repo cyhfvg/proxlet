@@ -10,7 +10,9 @@ Last updated: 2026-12-22
 - `--idle-timeout <SECS>` closes an established tunnel after that many
   seconds with no relayed bytes. A partial write resets the deadline.
   Each direction copies independently, so a slow write does not pause
-  reverse traffic. The default `0` leaves tunnels unbounded.
+  reverse traffic. The same deadline also closes a stalled HTTP request
+  or response body copy. The default `0` leaves tunnels and body copies
+  unbounded.
 - `--connect-timeout <SECS>` still bounds DNS, dials, and handshakes only.
 
 ## Shutdown
@@ -22,7 +24,8 @@ are then aborted. `kill <PID>` is enough for a normal stop.
 ## Daemon status files
 
 The parent reads `proxlet-daemon-<pid>.status` from the temp directory and
-deletes it after the child reports ready or fails.
+deletes it after the child reports ready or fails. The child creates that
+file exclusively with mode 0600 and refuses to follow a symlink.
 
 ## MCP
 

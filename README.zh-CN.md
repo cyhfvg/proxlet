@@ -14,7 +14,7 @@
 - 通过内置 daemon 参数在后台运行。
 - 监听遇到瞬时错误时继续接受连接, 不会因此退出。
 - 拨号和握手使用 `--connect-timeout` 限制时间, 默认 10 秒. 某个地址拨号很慢时不会占满整个超时才尝试下一个: 下一个地址在 250 毫秒后开始, 当前尝试失败则立刻开始.
-- 用 `--max-connections` 限制并发客户端, 默认 1024. `--idle-timeout` 可在隧道空闲后关闭连接, 默认 `0` 表示不限制. 一侧写入变慢时, 反向流量仍会继续转发.
+- 用 `--max-connections` 限制并发客户端, 默认 1024. `--idle-timeout` 可在隧道空闲或 HTTP 正文拷贝停滞时关闭连接, 默认 `0` 表示不限制. 一侧写入变慢时, 反向流量仍会继续转发.
 - 收到 SIGINT 或 SIGTERM 后停止接受新连接, 并排空进行中的连接.
 - `--mcp` 在标准输入输出上提供 MCP 接口.
 - 接受的客户端套接字和向外拨号的 TCP 连接都会启用 `TCP_NODELAY`。
@@ -277,7 +277,7 @@ Stop-Process -Id <PID> -Force
 | `--proxy-file <FILE>` | 上游代理 URL 文件，mode 0600。与 `--proxy` 和 `PROXLET_PROXY` 互斥 |
 | `--connect-timeout <SECS>` | DNS、TCP 拨号和握手超时, 单位秒, 必须大于 0, 默认值: `10`. 下一个地址在 250 毫秒后开始, 当前尝试失败则立刻开始 |
 | `--max-connections <COUNT>` | 最大并发客户端连接数. 必须大于 0. 默认值: `1024` |
-| `--idle-timeout <SECS>` | 隧道空闲这么多秒后关闭. 默认值: `0` (关闭该限制) |
+| `--idle-timeout <SECS>` | 隧道空闲或 HTTP 正文拷贝停滞这么多秒后关闭. 默认值: `0` (关闭该限制) |
 | `--mcp` | 在标准输入输出上提供 MCP 工具, 不启动监听 |
 | `--aes-secret <SECRET>` | 仅 `--type fakehttp` 使用的 AES secret。其他监听类型会启动失败。会出现在进程参数里，优先使用 `--aes-secret-file` |
 | `--aes-secret-file <FILE>` | AES secret 文件，mode 0600。仅 `--type fakehttp` 有效。与 `--aes-secret` 和 `PROXLET_AES_SECRET` 互斥 |

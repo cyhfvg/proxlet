@@ -120,7 +120,7 @@ pub struct Cli {
     )]
     pub max_connections: usize,
 
-    /// Close an established tunnel after this many idle seconds. 0 disables the idle timeout.
+    /// Close a silent tunnel or stalled HTTP body copy after this many seconds. 0 disables the idle timeout.
     #[arg(
         long,
         value_name = "SECS",

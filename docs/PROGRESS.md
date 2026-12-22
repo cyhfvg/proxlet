@@ -73,8 +73,8 @@ Last updated: 2026-12-22
   `--connect-timeout` seconds (default 10). Each attempt gets its own
   deadline. The next address starts after 250ms, or sooner when the current
   attempt fails, so one unreachable address family does not consume the whole
-  timeout. Handshake header reads use the same deadline. Established tunnels
-  and body copies are not idle-timed out.
+  timeout. Handshake header reads use the same deadline. `--connect-timeout`
+  does not idle-time established tunnels or body copies.
 - Mixed mode reads the bytes already waiting on the accepted socket and
   replays that buffer before choosing HTTP, SOCKS5, or TLS. It does not probe
   with a one-byte read, so the rest of the first segment is not left waiting
@@ -174,3 +174,8 @@ Last updated: 2026-12-22
 - `--mcp` serves version, describe, and validate tools over stdio.
 - Daemon startup deletes the temporary status file after the parent reads it.
 - A group- or world-readable TLS private key prints a startup warning.
+- `--idle-timeout` also closes a stalled HTTP request or response body copy.
+- Daemon status files are created exclusively with mode 0600 and do not
+  follow a symlink.
+- `--mcp` rejects a header line longer than 8 KiB and a body larger than
+  1 MiB.

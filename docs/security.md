@@ -40,3 +40,15 @@ on networks where that trust decision is acceptable.
 Absolute-form schemes are matched without regard to ASCII case.
 `Content-Length` and chunked bodies are capped at 64 MiB, one chunk
 is capped at 1 MiB, and chunked trailers are capped at 64 KiB.
+When `--idle-timeout` is set, a stalled body copy is closed.
+
+## Daemon status files
+
+The daemon child writes `proxlet-daemon-<pid>.status` in the temp
+directory with exclusive create and mode 0600. A symlink or other
+non-regular file at that path is refused.
+
+## MCP
+
+`--mcp` rejects a header line longer than 8 KiB and a body larger than
+1 MiB before allocating the frame.

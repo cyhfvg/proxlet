@@ -15,7 +15,7 @@ proxy endpoint and optionally routing traffic through an upstream proxy.
 - Runs in the background with a built-in daemon option.
 - Keeps accepting after transient listener errors instead of exiting.
 - Bounds DNS, TCP dials, and handshakes with `--connect-timeout` (default 10 seconds). A slow address does not use the whole timeout before the next address is dialed; the next one starts after 250ms, or sooner if the current attempt fails.
-- Caps concurrent clients with `--max-connections` (default 1024). `--idle-timeout` can close a silent tunnel; the default `0` leaves tunnels unbounded. A slow write on one side does not pause reverse traffic.
+- Caps concurrent clients with `--max-connections` (default 1024). `--idle-timeout` can close a silent tunnel or a stalled HTTP body copy; the default `0` leaves them unbounded. A slow write on one side does not pause reverse traffic.
 - Stops accepting on SIGINT or SIGTERM and drains in-flight connections.
 - Serves an MCP stdio interface with `--mcp`.
 - Enables `TCP_NODELAY` on accepted client sockets and outbound TCP connections.
@@ -323,7 +323,7 @@ Stop-Process -Id <PID> -Force
 | `--proxy-file <FILE>` | Upstream proxy URL file, mode 0600. Mutually exclusive with `--proxy` and `PROXLET_PROXY` |
 | `--connect-timeout <SECS>` | DNS, TCP dial, and handshake timeout in seconds. Must be greater than zero. Default: `10`. The next address starts after 250ms, or sooner if the current attempt fails |
 | `--max-connections <COUNT>` | Maximum concurrent client connections. Must be greater than zero. Default: `1024` |
-| `--idle-timeout <SECS>` | Close an established tunnel after this many idle seconds. Default: `0` (disabled) |
+| `--idle-timeout <SECS>` | Close a silent tunnel or stalled HTTP body copy after this many idle seconds. Default: `0` (disabled) |
 | `--mcp` | Serve the MCP tools on stdin/stdout instead of starting a listener |
 | `--aes-secret <SECRET>` | AES secret for `--type fakehttp`. Rejected on other listener types. Visible in process arguments; prefer `--aes-secret-file` |
 | `--aes-secret-file <FILE>` | AES secret file, mode 0600. Requires `--type fakehttp`. Mutually exclusive with `--aes-secret` and `PROXLET_AES_SECRET` |

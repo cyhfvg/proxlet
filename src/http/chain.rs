@@ -82,6 +82,7 @@ pub(super) async fn try_forward(
         &request.headers,
         &header,
         connector.connect_timeout(),
+        connector.idle_timeout(),
     )
     .await
     {

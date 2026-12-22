@@ -13,6 +13,10 @@ use serde_json::{Value, json};
 use crate::cli::Cli;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
+/// Largest accepted MCP header line, including the trailing newline.
+const MAX_MCP_HEADER_LINE: usize = 8 * 1024;
+/// Largest accepted MCP JSON body.
+const MAX_MCP_FRAME: usize = 1024 * 1024;
 
 /// Serve MCP requests on stdin/stdout until EOF.
 ///
@@ -58,7 +62,8 @@ pub fn serve_stdio() -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error when the header is malformed or the body is not JSON.
+/// Returns an error when a header line or body exceeds the MCP size limits,
+/// the header is malformed, or the body is not JSON.
 fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>> {
     let mut content_length = None;
     loop {
@@ -66,6 +71,9 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>> {
         let read = reader.read_line(&mut line)?;
         if read == 0 {
             return Ok(None);
+        }
+        if line.len() > MAX_MCP_HEADER_LINE {
+            anyhow::bail!("MCP header line exceeds {MAX_MCP_HEADER_LINE} bytes");
         }
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
@@ -85,6 +93,9 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>> {
     }
     let length =
         content_length.ok_or_else(|| anyhow::anyhow!("MCP frame is missing Content-Length"))?;
+    if length > MAX_MCP_FRAME {
+        anyhow::bail!("MCP frame exceeds {MAX_MCP_FRAME} bytes");
+    }
     let mut body = vec![0_u8; length];
     reader.read_exact(&mut body)?;
     Ok(Some(serde_json::from_slice(&body)?))
@@ -336,5 +347,13 @@ mod tests {
             names,
             ["proxlet_version", "proxlet_describe", "proxlet_validate"]
         );
+    }
+
+    #[test]
+    fn oversized_content_length_is_rejected_before_allocation() {
+        let input = b"Content-Length: 1099511627776\r\n\r\n";
+        let mut reader = std::io::Cursor::new(&input[..]);
+        let error = read_frame(&mut reader).expect_err("huge frame");
+        assert!(error.to_string().contains("MCP frame exceeds"), "{error}");
     }
 }

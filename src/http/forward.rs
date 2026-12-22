@@ -39,7 +39,9 @@ const HOP_BY_HOP: &[&str] = &[
 /// * `request_headers` - Original request headers, used only to frame the body.
 /// * `origin_header` - Rewritten origin-form request header, including the blank line.
 /// * `timeout` - Deadline for the origin request header write and each origin
-///   response header read. Body copies are not timed out.
+///   response header read.
+/// * `idle` - Idle deadline for body copies. `None` leaves a stalled body
+///   unbounded.
 ///
 /// # Returns
 ///
@@ -47,12 +49,13 @@ const HOP_BY_HOP: &[&str] = &[
 ///
 /// # Errors
 ///
-/// Returns an error when body forwarding or the origin response fails.
+/// Returns an error when body forwarding or the origin response fails, or when
+/// a body copy stays idle longer than `idle`.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// forward::exchange(&mut client, &mut remote, &method, &headers, &origin_header, timeout).await?;
+/// forward::exchange(&mut client, &mut remote, &method, &headers, &origin_header, timeout, idle).await?;
 /// ```
 pub(super) async fn exchange(
     client: &mut BoxStream,
@@ -61,16 +64,17 @@ pub(super) async fn exchange(
     request_headers: &[(String, String)],
     origin_header: &[u8],
     timeout: Duration,
+    idle: Option<Duration>,
 ) -> Result<()> {
     with_timeout(timeout, "origin request header", async {
         remote.write_all(origin_header).await?;
         Ok::<(), std::io::Error>(())
     })
     .await?;
-    forward_framed_body(client, remote, request_headers).await?;
-    remote.flush().await?;
+    forward_framed_body(client, remote, request_headers, idle).await?;
+    with_idle(idle, "origin request flush", remote.flush()).await?;
     // 请求体已经写完. 1xx 没有正文, 读到最终响应再写回客户端.
-    // 每一次响应头读取用全新超时, 不把超时套到正文拷贝上.
+    // 每一次响应头读取用全新超时. 正文拷贝使用 idle, 不使用 handshake 超时.
     let response = loop {
         let header =
             with_timeout(timeout, "origin response header", read_header(remote, &[])).await?;
@@ -87,12 +91,48 @@ pub(super) async fn exchange(
     .await?;
     if response.has_body(method) {
         if body_is_framed(&response.headers) {
-            forward_framed_body(remote, client, &response.headers).await?;
+            forward_framed_body(remote, client, &response.headers, idle).await?;
         } else {
-            copy_until_eof_limited(remote, client, MAX_BODY_BYTES).await?;
+            copy_until_eof_limited(remote, client, MAX_BODY_BYTES, idle).await?;
         }
     }
     Ok(())
+}
+
+/// Run one body read or write and fail when it stays idle.
+///
+/// # Parameters
+///
+/// * `idle` - Idle deadline. `None` waits until the operation finishes.
+/// * `what` - Lowercase label included in the timeout error.
+/// * `fut` - Read, write, or flush to bound.
+///
+/// # Returns
+///
+/// Returns the successful value of `fut`.
+///
+/// # Errors
+///
+/// Returns `fut`'s error, or `{what} idle timeout` when `idle` elapses.
+///
+/// # Examples
+///
+/// ```ignore
+/// with_idle(idle, "HTTP body read", stream.read(&mut buf)).await?;
+/// ```
+async fn with_idle<T>(
+    idle: Option<Duration>,
+    what: &str,
+    fut: impl std::future::Future<Output = std::io::Result<T>>,
+) -> Result<T> {
+    match idle {
+        None => Ok(fut.await?),
+        Some(idle) => match tokio::time::timeout(idle, fut).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => bail!("{what} idle timeout"),
+        },
+    }
 }
 
 /// Append end-to-end headers, an optional Host, and `Connection: close`.
@@ -437,6 +477,7 @@ fn content_length(headers: &[(String, String)]) -> Result<Option<u64>> {
 /// * `from` - Stream that still has the body unread.
 /// * `to` - Stream that receives the body.
 /// * `headers` - Headers that describe the body framing.
+/// * `idle` - Idle deadline for each body read or write.
 ///
 /// # Returns
 ///
@@ -444,25 +485,71 @@ fn content_length(headers: &[(String, String)]) -> Result<Option<u64>> {
 ///
 /// # Errors
 ///
-/// Returns an error when the body ends early, chunk framing is invalid, or I/O fails.
+/// Returns an error when the body ends early, chunk framing is invalid, I/O
+/// fails, or a copy stays idle longer than `idle`.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// forward_framed_body(&mut client, &mut remote, &request.headers).await?;
+/// forward_framed_body(&mut client, &mut remote, &request.headers, idle).await?;
 /// ```
 async fn forward_framed_body(
     from: &mut BoxStream,
     to: &mut BoxStream,
     headers: &[(String, String)],
+    idle: Option<Duration>,
 ) -> Result<()> {
     if is_chunked(headers) {
-        return forward_chunked_body(from, to).await;
+        return forward_chunked_body(from, to, idle).await;
     }
     if let Some(len) = content_length(headers)? {
-        copy_exact(from, to, len).await?;
+        copy_exact(from, to, len, idle).await?;
     }
     Ok(())
+}
+
+/// Copy until EOF, rejecting a body larger than `limit`.
+///
+/// # Parameters
+///
+/// * `from` - Source stream.
+/// * `to` - Destination stream.
+/// * `limit` - Maximum accepted byte count.
+/// * `idle` - Idle deadline for each body read or write.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after the source reaches EOF within `limit`.
+///
+/// # Errors
+///
+/// Returns an error when the body exceeds `limit`, I/O fails, or a copy stays
+/// idle longer than `idle`.
+///
+/// # Examples
+///
+/// ```ignore
+/// copy_until_eof_limited(&mut from, &mut to, 64 * 1024 * 1024, idle).await?;
+/// ```
+async fn copy_until_eof_limited(
+    from: &mut BoxStream,
+    to: &mut BoxStream,
+    limit: u64,
+    idle: Option<Duration>,
+) -> Result<()> {
+    let mut copied = 0_u64;
+    let mut buf = [0_u8; 8192];
+    loop {
+        let read = with_idle(idle, "HTTP body read", from.read(&mut buf)).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        copied = copied.saturating_add(read as u64);
+        if copied > limit {
+            bail!("HTTP message body exceeds {limit} bytes");
+        }
+        with_idle(idle, "HTTP body write", to.write_all(&buf[..read])).await?;
+    }
 }
 
 /// Copy an exact number of body bytes.
@@ -472,6 +559,7 @@ async fn forward_framed_body(
 /// * `from` - Source stream.
 /// * `to` - Destination stream.
 /// * `remaining` - Bytes still to copy.
+/// * `idle` - Idle deadline for each body read or write.
 ///
 /// # Returns
 ///
@@ -479,63 +567,28 @@ async fn forward_framed_body(
 ///
 /// # Errors
 ///
-/// Returns an error when the source ends early or I/O fails.
+/// Returns an error when the source ends early, I/O fails, or a copy stays
+/// idle longer than `idle`.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// copy_exact(&mut from, &mut to, 4).await?;
+/// copy_exact(&mut from, &mut to, 4, idle).await?;
 /// ```
-/// Copy until EOF, rejecting a body larger than `limit`.
-///
-/// # Parameters
-///
-/// * `from` - Source stream.
-/// * `to` - Destination stream.
-/// * `limit` - Maximum accepted byte count.
-///
-/// # Returns
-///
-/// Returns `Ok(())` after the source reaches EOF within `limit`.
-///
-/// # Errors
-///
-/// Returns an error when the body exceeds `limit` or I/O fails.
-///
-/// # Examples
-///
-/// ```ignore
-/// copy_until_eof_limited(&mut from, &mut to, 64 * 1024 * 1024).await?;
-/// ```
-async fn copy_until_eof_limited(
+async fn copy_exact(
     from: &mut BoxStream,
     to: &mut BoxStream,
-    limit: u64,
+    mut remaining: u64,
+    idle: Option<Duration>,
 ) -> Result<()> {
-    let mut copied = 0_u64;
-    let mut buf = [0_u8; 8192];
-    loop {
-        let read = from.read(&mut buf).await?;
-        if read == 0 {
-            return Ok(());
-        }
-        copied = copied.saturating_add(read as u64);
-        if copied > limit {
-            bail!("HTTP message body exceeds {limit} bytes");
-        }
-        to.write_all(&buf[..read]).await?;
-    }
-}
-
-async fn copy_exact(from: &mut BoxStream, to: &mut BoxStream, mut remaining: u64) -> Result<()> {
     let mut buf = [0_u8; 8192];
     while remaining > 0 {
         let want = remaining.min(buf.len() as u64) as usize;
-        let read = from.read(&mut buf[..want]).await?;
+        let read = with_idle(idle, "HTTP body read", from.read(&mut buf[..want])).await?;
         if read == 0 {
             bail!("HTTP message body ended early");
         }
-        to.write_all(&buf[..read]).await?;
+        with_idle(idle, "HTTP body write", to.write_all(&buf[..read])).await?;
         remaining -= read as u64;
     }
     Ok(())
@@ -547,6 +600,7 @@ async fn copy_exact(from: &mut BoxStream, to: &mut BoxStream, mut remaining: u64
 ///
 /// * `from` - Source stream positioned at the first chunk-size line.
 /// * `to` - Destination stream.
+/// * `idle` - Idle deadline for each body read or write.
 ///
 /// # Returns
 ///
@@ -554,18 +608,23 @@ async fn copy_exact(from: &mut BoxStream, to: &mut BoxStream, mut remaining: u64
 ///
 /// # Errors
 ///
-/// Returns an error when a chunk line is malformed, the body ends early, or I/O fails.
+/// Returns an error when a chunk line is malformed, the body ends early, I/O
+/// fails, or a copy stays idle longer than `idle`.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// forward_chunked_body(&mut from, &mut to).await?;
+/// forward_chunked_body(&mut from, &mut to, idle).await?;
 /// ```
-async fn forward_chunked_body(from: &mut BoxStream, to: &mut BoxStream) -> Result<()> {
+async fn forward_chunked_body(
+    from: &mut BoxStream,
+    to: &mut BoxStream,
+    idle: Option<Duration>,
+) -> Result<()> {
     let mut total = 0_u64;
     loop {
-        let line = read_crlf_line(from).await?;
-        to.write_all(&line).await?;
+        let line = read_crlf_line(from, idle).await?;
+        with_idle(idle, "HTTP chunk write", to.write_all(&line)).await?;
         let size_text = std::str::from_utf8(&line)?;
         let size_text = size_text.trim().split(';').next().unwrap_or("").trim();
         let size = u64::from_str_radix(size_text, 16)
@@ -580,24 +639,24 @@ async fn forward_chunked_body(from: &mut BoxStream, to: &mut BoxStream) -> Resul
         if size == 0 {
             let mut trailers = 0_u64;
             loop {
-                let trailer = read_crlf_line(from).await?;
+                let trailer = read_crlf_line(from, idle).await?;
                 trailers = trailers.saturating_add(trailer.len() as u64);
                 if trailers > MAX_TRAILER_BYTES {
                     bail!("HTTP trailers exceed {MAX_TRAILER_BYTES} bytes");
                 }
-                to.write_all(&trailer).await?;
+                with_idle(idle, "HTTP trailer write", to.write_all(&trailer)).await?;
                 if trailer == b"\r\n" {
                     return Ok(());
                 }
             }
         }
-        copy_exact(from, to, size).await?;
+        copy_exact(from, to, size, idle).await?;
         let mut crlf = [0_u8; 2];
-        from.read_exact(&mut crlf).await?;
+        with_idle(idle, "HTTP chunk delimiter", from.read_exact(&mut crlf)).await?;
         if &crlf != b"\r\n" {
             bail!("HTTP chunk missing CRLF");
         }
-        to.write_all(&crlf).await?;
+        with_idle(idle, "HTTP chunk delimiter write", to.write_all(&crlf)).await?;
     }
 }
 
@@ -606,6 +665,7 @@ async fn forward_chunked_body(from: &mut BoxStream, to: &mut BoxStream) -> Resul
 /// # Parameters
 ///
 /// * `stream` - Stream to read.
+/// * `idle` - Idle deadline for the line read.
 ///
 /// # Returns
 ///
@@ -613,16 +673,28 @@ async fn forward_chunked_body(from: &mut BoxStream, to: &mut BoxStream) -> Resul
 ///
 /// # Errors
 ///
-/// Returns an error when the line exceeds the header limit, the stream ends, or I/O fails.
+/// Returns an error when the line exceeds the header limit, the stream ends,
+/// I/O fails, or the read stays idle longer than `idle`.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// let line = read_crlf_line(&mut stream).await?;
+/// let line = read_crlf_line(&mut stream, idle).await?;
 /// ```
-async fn read_crlf_line(stream: &mut BoxStream) -> Result<Vec<u8>> {
+async fn read_crlf_line(stream: &mut BoxStream, idle: Option<Duration>) -> Result<Vec<u8>> {
     // 块读多出来的是 chunk data, 必须交还, 否则后面的 read_exact 会丢字节.
-    crate::bufio::read_until(stream, &[], b"\r\n", MAX_HEADER_SIZE, "HTTP line").await
+    match idle {
+        None => crate::bufio::read_until(stream, &[], b"\r\n", MAX_HEADER_SIZE, "HTTP line").await,
+        Some(idle) => match tokio::time::timeout(
+            idle,
+            crate::bufio::read_until(stream, &[], b"\r\n", MAX_HEADER_SIZE, "HTTP line"),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => bail!("HTTP line idle timeout"),
+        },
+    }
 }
 
 /// Keep the client path and query when rewriting absolute-form to origin-form.
