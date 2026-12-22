@@ -53,6 +53,54 @@ fn version_flag_prints_the_crate_version() {
 }
 
 #[test]
+fn oversized_mcp_content_length_fails_without_aborting() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_proxlet"))
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"Content-Length: 1099511627776\r\n\r\n")
+        .expect("huge frame");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("mcp output");
+    assert!(!output.status.success(), "oversized MCP frame must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("MCP frame exceeds"), "{stderr}");
+    assert!(
+        !stderr.contains("memory allocation"),
+        "oversized frame must not allocate: {stderr}"
+    );
+}
+
+#[test]
+fn oversized_mcp_header_without_newline_fails_without_aborting() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_proxlet"))
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(&vec![b'A'; 8 * 1024 + 1])
+        .expect("huge header");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("mcp output");
+    assert!(!output.status.success(), "oversized MCP header must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("MCP header line exceeds"), "{stderr}");
+}
+
+#[test]
 fn mcp_frame_reader_needs_content_length() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_proxlet"))
         .arg("--mcp")

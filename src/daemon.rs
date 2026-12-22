@@ -8,7 +8,7 @@ use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -25,6 +25,7 @@ use args::background_args;
 const READY_PREFIX: &str = "ready ";
 const ERROR_PREFIX: &str = "error ";
 const CHILD_MARKER: &str = "PROXLET_DAEMON_CHILD";
+const STATUS_PATH_ENV: &str = "PROXLET_DAEMON_STATUS";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 static CHILD_REPORTED: AtomicBool = AtomicBool::new(false);
 
@@ -43,7 +44,7 @@ static CHILD_REPORTED: AtomicBool = AtomicBool::new(false);
 ///
 /// Returns an error when configuration, file checks, process spawn, the
 /// readiness file, or binding fails. A failed start does not leave the child
-/// running.
+/// running or the private status directory behind.
 ///
 /// # Examples
 ///
@@ -53,23 +54,32 @@ static CHILD_REPORTED: AtomicBool = AtomicBool::new(false);
 pub fn spawn(cli: &Cli) -> Result<()> {
     crate::secret::warn_argv_secrets(&cli.visible_secret_flags());
     validate(cli)?;
-    let mut command = Command::new(current_executable()?);
+    let executable = current_executable()?;
+    let stdout = log_stdio(cli)?;
+    let status = create_status_dir()?;
+    let mut command = Command::new(executable);
     command
         .args(background_args(cli))
         .env(CHILD_MARKER, "1")
+        .env(STATUS_PATH_ENV, &status.file)
         .stdin(Stdio::null())
-        .stdout(log_stdio(cli)?)
+        .stdout(stdout)
         .stderr(Stdio::null());
     configure_detached_process(&mut command);
     #[cfg(windows)]
     prevent_stdio_inheritance();
-    let mut child = command
-        .spawn()
-        .context("could not start detached proxlet process")?;
-    let addr = match wait_until_ready(child.id()) {
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            status.cleanup();
+            return Err(error).context("could not start detached proxlet process");
+        }
+    };
+    let addr = match wait_until_ready(&mut child, &status.file) {
         Ok(addr) => addr,
         Err(error) => {
             stop_child(&mut child);
+            status.cleanup();
             return Err(error);
         }
     };
@@ -77,8 +87,10 @@ pub fn spawn(cli: &Cli) -> Result<()> {
         && let Err(error) = write_pid_file(path, child.id())
     {
         stop_child(&mut child);
+        status.cleanup();
         return Err(error.context("could not write pid file; stopped the background process"));
     }
+    status.cleanup();
     println!(
         "proxlet listening on {addr} in background with PID {}",
         child.id()
@@ -110,91 +122,164 @@ pub fn report_ready(addr: SocketAddr) -> Result<()> {
     if !is_daemon_child() {
         return Ok(());
     }
-    let status_file = status_file_for(std::process::id());
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&status_file)
-        .with_context(|| format!("could not open {}", status_file.display()))?;
-    use std::io::Write as _;
-    writeln!(file, "{READY_PREFIX}{addr}")?;
-    file.sync_all()?;
+    let status_file = child_status_file()?;
+    write_status_file(&status_file, &format!("{READY_PREFIX}{addr}"))?;
     CHILD_REPORTED.store(true, Ordering::Relaxed);
     Ok(())
 }
 
-/// Locate the daemon status file shared with the parent process.
+/// Private daemon status directory created by the parent before spawn.
+struct StatusDir {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl StatusDir {
+    /// Remove the status file and its private directory.
+    ///
+    /// # Parameters
+    ///
+    /// * `self` - Status directory created for one daemon start.
+    ///
+    /// # Returns
+    ///
+    /// This function does not return a value.
+    ///
+    /// # Errors
+    ///
+    /// Cleanup failures are ignored. A leftover private directory is not a
+    /// startup failure after the parent has already read the status.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// status.cleanup();
+    /// ```
+    fn cleanup(&self) {
+        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+impl Drop for StatusDir {
+    /// Remove the private status directory when spawn returns.
+    ///
+    /// # Parameters
+    ///
+    /// * `self` - Status directory created for one daemon start.
+    ///
+    /// # Returns
+    ///
+    /// This function does not return a value.
+    ///
+    /// # Errors
+    ///
+    /// Cleanup failures are ignored.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// drop(status);
+    /// ```
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Create a private directory for one daemon status file.
 ///
 /// # Parameters
 ///
-/// * `pid` - Daemon child PID.
+/// This function takes no parameters.
 ///
 /// # Returns
 ///
-/// Returns the status file path in the system temp directory.
+/// Returns a mode 0700 directory and the status file path inside it.
 ///
 /// # Errors
 ///
-/// This function does not return errors.
+/// Returns an error when the random name cannot be generated or the directory
+/// cannot be created.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// let path = status_file_for(child.id());
+/// let status = create_status_dir()?;
 /// ```
-fn status_file_for(pid: u32) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("proxlet-daemon-{pid}.status"))
+fn create_status_dir() -> Result<StatusDir> {
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).context("could not generate daemon status directory name")?;
+    let mut name = format!("proxlet-daemon-{}-", std::process::id());
+    for byte in nonce {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    let dir = std::env::temp_dir().join(name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    Ok(StatusDir {
+        file: dir.join("status"),
+        dir,
+    })
 }
 
-/// Check whether a child process has exited.
+/// Read the daemon status file path supplied by the parent.
 ///
 /// # Parameters
 ///
-/// * `pid` - Child PID to probe.
+/// This function takes no parameters.
 ///
 /// # Returns
 ///
-/// Returns `true` when the process no longer exists.
+/// Returns the status file path from `PROXLET_DAEMON_STATUS`.
 ///
 /// # Errors
 ///
-/// This function does not return errors.
+/// Returns an error when the parent did not set a status path.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// if child_exited(pid) { bail!("..."); }
+/// let path = child_status_file()?;
 /// ```
-#[cfg(unix)]
-fn child_exited(pid: u32) -> bool {
-    let probe = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    probe != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
+fn child_status_file() -> Result<PathBuf> {
+    env::var_os(STATUS_PATH_ENV)
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("daemon status path is missing"))
 }
 
-#[cfg(windows)]
-fn child_exited(pid: u32) -> bool {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(desired_access: u32, inherit: i32, process_id: u32)
-        -> *mut std::ffi::c_void;
-        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return true;
-        }
-        CloseHandle(handle);
-        false
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn child_exited(_pid: u32) -> bool {
-    true
+/// Check whether the daemon child has already exited.
+///
+/// # Parameters
+///
+/// * `child` - Spawned daemon child.
+///
+/// # Returns
+///
+/// Returns `true` when `try_wait` reports an exit status.
+///
+/// # Errors
+///
+/// This function does not return errors. A wait failure is treated as still
+/// running so the startup timeout remains the fallback.
+///
+/// # Examples
+///
+/// ```ignore
+/// if child_exited(&mut child) { bail!("..."); }
+/// ```
+fn child_exited(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
 }
 
 /// Report a startup failure to the daemon parent.
@@ -226,17 +311,137 @@ pub fn report_failure(error: &anyhow::Error) {
     let message = format!("{error:#}").replace(['\n', '\r'], "; ");
     println!("proxlet: {message}");
     let _ = io::stdout().flush();
-    let status_file = status_file_for(std::process::id());
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&status_file)
-    {
-        use std::io::Write as _;
-        let _ = writeln!(file, "{ERROR_PREFIX}{message}");
-        let _ = file.sync_all();
+    if let Ok(status_file) = child_status_file() {
+        let _ = write_status_file(&status_file, &format!("{ERROR_PREFIX}{message}"));
     }
+}
+
+/// Write one daemon status line without following a symlink.
+///
+/// # Parameters
+///
+/// * `path` - Status file path in the temp directory.
+/// * `line` - Ready or error line without a trailing newline.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after the line is written and synced.
+///
+/// # Errors
+///
+/// Returns an error when the path is a symlink or not a regular file, or when
+/// the exclusive create or write fails.
+///
+/// # Examples
+///
+/// ```ignore
+/// write_status_file(Path::new("/tmp/proxlet-daemon-1.status"), "ready 127.0.0.1:1080")?;
+/// ```
+fn write_status_file(path: &Path, line: &str) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    writeln!(file, "{line}")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Read one daemon status file without following a symlink.
+///
+/// # Parameters
+///
+/// * `path` - Status file path written by the child.
+///
+/// # Returns
+///
+/// Returns the file contents.
+///
+/// # Errors
+///
+/// Returns an error when the path is missing, is not a regular file, or cannot
+/// be read.
+///
+/// # Examples
+///
+/// ```ignore
+/// let text = read_status_file(Path::new("/tmp/proxlet-daemon-1.status"))?;
+/// ```
+fn read_status_file(path: &Path) -> Result<String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("could not stat {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!(
+            "daemon status path is not a regular file: {}",
+            path.display()
+        );
+    }
+    ensure_status_owner(path, &metadata)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    Ok(text)
+}
+
+/// Reject a status file that is not owned by this user or is group-readable.
+///
+/// # Parameters
+///
+/// * `path` - Status file path used in the error.
+/// * `metadata` - Metadata from `symlink_metadata`.
+///
+/// # Returns
+///
+/// Returns `Ok(())` when the file belongs to the current user.
+///
+/// # Errors
+///
+/// Returns an error when the owner or mode is unsafe. Non-Unix platforms do
+/// not check an ACL.
+///
+/// # Examples
+///
+/// ```ignore
+/// ensure_status_owner(path, &metadata)?;
+/// ```
+fn ensure_status_owner(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            bail!(
+                "daemon status path is not owned by this user: {}",
+                path.display()
+            );
+        }
+        if metadata.mode() & 0o077 != 0 {
+            bail!(
+                "daemon status path is readable by other users: {}",
+                path.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, metadata);
+    }
+    Ok(())
 }
 
 /// Check files and the upstream URL before detaching.
@@ -317,7 +522,7 @@ fn log_stdio(cli: &Cli) -> Result<Stdio> {
 ///
 /// # Parameters
 ///
-/// * `pid` - PID of the spawned child whose status file is read.
+/// * `child` - Spawned daemon child whose status file is read.
 ///
 /// # Returns
 ///
@@ -331,20 +536,17 @@ fn log_stdio(cli: &Cli) -> Result<Stdio> {
 /// # Examples
 ///
 /// ```ignore
-/// let addr = wait_until_ready(child.id())?;
+/// let addr = wait_until_ready(&mut child, status_file)?;
 /// ```
-fn wait_until_ready(pid: u32) -> Result<SocketAddr> {
-    let status_file = status_file_for(pid);
-    let result = wait_until_ready_inner(pid, &status_file);
-    let _ = std::fs::remove_file(&status_file);
-    result
+fn wait_until_ready(child: &mut Child, status_file: &Path) -> Result<SocketAddr> {
+    wait_until_ready_inner(child, status_file)
 }
 
 /// Poll the daemon status file until the child reports ready or fails.
 ///
 /// # Parameters
 ///
-/// * `pid` - PID of the spawned child whose status file is read.
+/// * `child` - Spawned daemon child whose status file is read.
 /// * `status_file` - Temporary status file written by the child.
 ///
 /// # Returns
@@ -355,19 +557,19 @@ fn wait_until_ready(pid: u32) -> Result<SocketAddr> {
 ///
 /// Returns an error when the child fails, exits early, or does not report
 /// within [`STARTUP_TIMEOUT`].
-fn wait_until_ready_inner(pid: u32, status_file: &std::path::Path) -> Result<SocketAddr> {
+fn wait_until_ready_inner(child: &mut Child, status_file: &std::path::Path) -> Result<SocketAddr> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
-        if let Ok(text) = std::fs::read_to_string(status_file) {
+        if let Ok(text) = read_status_file(status_file) {
             let line = text.lines().next().unwrap_or_default().to_owned();
             if line.is_empty() {
-                if child_exited(pid) {
+                if child_exited(child) {
                     bail!("background proxlet exited before listening");
                 }
             } else {
                 return parse_status(&line);
             }
-        } else if child_exited(pid) {
+        } else if child_exited(child) {
             bail!("background proxlet exited before listening");
         }
         if Instant::now() >= deadline {
@@ -703,3 +905,54 @@ fn prevent_stdio_inheritance() {
 /// configure_detached_process(&mut command);
 /// ```
 fn configure_detached_process(_command: &mut Command) {}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_file_refuses_to_follow_a_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "ORIGINAL\n").expect("victim");
+        let status = dir.path().join("proxlet-daemon-1.status");
+        std::os::unix::fs::symlink(&victim, &status).expect("symlink");
+
+        write_status_file(&status, "ready 127.0.0.1:1080").expect_err("symlink");
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("victim read"),
+            "ORIGINAL\n"
+        );
+        assert!(read_status_file(&status).is_err());
+    }
+
+    #[test]
+    fn status_file_rejects_a_group_readable_planted_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let status = dir.path().join("status");
+        std::fs::write(&status, "ready 127.0.0.1:9\n").expect("plant");
+        std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        let error = read_status_file(&status).expect_err("group readable");
+        assert!(
+            error.to_string().contains("readable by other users"),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod status_dir_tests {
+    use super::*;
+
+    #[test]
+    fn status_dir_is_removed_when_dropped() {
+        let status = create_status_dir().expect("status dir");
+        let dir = status.dir.clone();
+        let file = status.file.clone();
+        drop(status);
+        assert!(!file.exists());
+        assert!(!dir.exists());
+    }
+}

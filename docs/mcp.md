@@ -8,7 +8,8 @@ Start the stdio server with:
 proxlet --mcp
 ```
 
-The transport is JSON-RPC 2.0 with `Content-Length` framing.
+The transport is JSON-RPC 2.0 with `Content-Length` framing. A header line
+longer than 8 KiB or a body larger than 1 MiB is rejected.
 
 ## Tools
 

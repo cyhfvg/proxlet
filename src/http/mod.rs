@@ -207,6 +207,7 @@ pub async fn serve(
         &request.headers,
         &origin_header,
         connector.connect_timeout(),
+        connector.idle_timeout(),
     )
     .await
     {

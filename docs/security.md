@@ -40,3 +40,18 @@ on networks where that trust decision is acceptable.
 Absolute-form schemes are matched without regard to ASCII case.
 `Content-Length` and chunked bodies are capped at 64 MiB, one chunk
 is capped at 1 MiB, and chunked trailers are capped at 64 KiB.
+When `--idle-timeout` is set, a stalled body copy is closed.
+
+## Daemon status files
+
+The parent creates a private mode 0700 directory in the temp directory
+and passes the status path to the child. The child writes that file with
+exclusive create and mode 0600. A symlink, a file owned by another user,
+or a group-readable file is refused. The parent removes that directory
+when daemon startup returns, including when setup fails after the
+directory is created.
+
+## MCP
+
+`--mcp` rejects a header line longer than 8 KiB and a body larger than
+1 MiB before allocating the frame.
