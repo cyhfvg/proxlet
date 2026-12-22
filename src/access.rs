@@ -185,6 +185,7 @@ pub fn canonical_client_ip(ip: IpAddr) -> IpAddr {
 ///
 /// * `host` - Listen host from `--lhost`.
 /// * `port` - Listen port from `--lport`.
+/// * `timeout` - Deadline for the DNS lookup.
 ///
 /// # Returns
 ///
@@ -201,10 +202,18 @@ pub fn canonical_client_ip(ip: IpAddr) -> IpAddr {
 /// ```text
 /// localhost:1080 -> 127.0.0.1:1080, warning lists ::1:1080 when both exist
 /// ```
-pub(crate) async fn resolve_listen_address(host: &str, port: u16) -> Result<SocketAddr> {
-    let addresses = tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("could not resolve listen host {host}"))?;
+pub(crate) async fn resolve_listen_address(
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<SocketAddr> {
+    let addresses = crate::connector::with_timeout(
+        timeout,
+        "listen DNS lookup",
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .with_context(|| format!("could not resolve listen host {host}"))?;
     let (listen, unused) = choose_listen_address(addresses)
         .ok_or_else(|| anyhow!("could not resolve listen host {host}"))?;
     if !unused.is_empty() {

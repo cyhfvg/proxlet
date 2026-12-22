@@ -14,7 +14,10 @@ proxy endpoint and optionally routing traffic through an upstream proxy.
 - Provides username/password authentication and source IP allowlists.
 - Runs in the background with a built-in daemon option.
 - Keeps accepting after transient listener errors instead of exiting.
-- Bounds DNS, TCP dials, and handshakes with `--connect-timeout` (default 10 seconds). A slow address does not use the whole timeout before the next address is dialed; the next one starts after 250ms, or sooner if the current attempt fails. Established tunnels are not idle-timed out.
+- Bounds DNS, TCP dials, and handshakes with `--connect-timeout` (default 10 seconds). A slow address does not use the whole timeout before the next address is dialed; the next one starts after 250ms, or sooner if the current attempt fails.
+- Caps concurrent clients with `--max-connections` (default 1024). `--idle-timeout` can close a silent tunnel; the default `0` leaves tunnels unbounded.
+- Stops accepting on SIGINT or SIGTERM and drains in-flight connections.
+- Serves an MCP stdio interface with `--mcp`.
 - Enables `TCP_NODELAY` on accepted client sockets and outbound TCP connections.
 - Relays tunnel bytes with tokio's default 8 KiB buffers. A 256 KiB bidirectional loopback benchmark did not show a clear gain from larger buffers.
 - Ships as a single executable for easy deployment.
@@ -167,7 +170,8 @@ body chunk. When `--aes-secret` is set, that hello frame is encrypted and
 authenticated with AES-256-GCM over the handshake fields, the client
 contributes a random nonce and the server a random salt, and replayed
 handshakes are rejected. Both upstream and downstream `proxlet` instances
-must run the same fakehttp implementation version.
+must run the same fakehttp implementation version. This release speaks
+fakehttp v3 and derives keys with HKDF-SHA256.
 
 With `--aes-secret`, fakehttp tunnel payloads are framed and encrypted with
 AES-256-GCM. Key material is derived from the secret plus the per-connection
@@ -317,7 +321,10 @@ Stop-Process -Id <PID> -Force
 | `-t, --type <type>` | Proxy type, default: `http` |
 | `--proxy <SCHEMA_URL>` | Upstream proxy URL. Prefer `--proxy-file` when the URL contains a secret |
 | `--proxy-file <FILE>` | Upstream proxy URL file, mode 0600. Mutually exclusive with `--proxy` and `PROXLET_PROXY` |
-| `--connect-timeout <SECS>` | DNS, TCP dial, and handshake timeout in seconds. Must be greater than zero. Default: `10`. The next address starts after 250ms, or sooner if the current attempt fails. Established tunnels are not idle-timed out |
+| `--connect-timeout <SECS>` | DNS, TCP dial, and handshake timeout in seconds. Must be greater than zero. Default: `10`. The next address starts after 250ms, or sooner if the current attempt fails |
+| `--max-connections <COUNT>` | Maximum concurrent client connections. Must be greater than zero. Default: `1024` |
+| `--idle-timeout <SECS>` | Close an established tunnel after this many idle seconds. Default: `0` (disabled) |
+| `--mcp` | Serve the MCP tools on stdin/stdout instead of starting a listener |
 | `--aes-secret <SECRET>` | AES secret for `--type fakehttp`. Rejected on other listener types. Visible in process arguments; prefer `--aes-secret-file` |
 | `--aes-secret-file <FILE>` | AES secret file, mode 0600. Requires `--type fakehttp`. Mutually exclusive with `--aes-secret` and `PROXLET_AES_SECRET` |
 | `--max-frame-size <KB>` | fakehttp encrypted frame payload size in KiB: `8`, `16`, `32`, or `64`; default: `16` |
@@ -325,7 +332,10 @@ Stop-Process -Id <PID> -Force
 | `--tls-cert <FILE>` | Certificate file for HTTPS mode |
 | `--tls-key <FILE>` | Private key file for HTTPS mode |
 
-Run `proxlet --help` for the complete command-line reference.
+Run `proxlet --help` for the complete command-line reference. `proxlet --version`
+prints the crate version.
+
+See [docs/README.md](docs/README.md) for the documentation index.
 
 ## Security
 

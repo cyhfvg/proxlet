@@ -42,6 +42,12 @@ pub(super) fn background_args(cli: &Cli) -> Vec<OsString> {
         "--connect-timeout",
         cli.connect_timeout.to_string(),
     );
+    push_arg(
+        &mut args,
+        "--max-connections",
+        cli.max_connections.to_string(),
+    );
+    push_arg(&mut args, "--idle-timeout", cli.idle_timeout.to_string());
     for entry in &cli.allow_ip {
         push_arg(&mut args, "--allow-ip", format_allowed(entry));
     }

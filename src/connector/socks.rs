@@ -44,11 +44,15 @@ pub(super) async fn open_socks5(
     if remote_dns || target.host.parse::<IpAddr>().is_ok() {
         return dial_socks(endpoint, target, remote_dns, timeout).await;
     }
-    let addresses: Vec<IpAddr> = tokio::net::lookup_host((target.host.as_str(), target.port))
-        .await
-        .with_context(|| format!("could not resolve {}", target.host))?
-        .map(|address| address.ip())
-        .collect();
+    let addresses: Vec<IpAddr> = super::with_timeout(
+        timeout,
+        "DNS lookup",
+        tokio::net::lookup_host((target.host.as_str(), target.port)),
+    )
+    .await
+    .with_context(|| format!("could not resolve {}", target.host))?
+    .map(|address| address.ip())
+    .collect();
     let endpoint = endpoint.clone();
     let port = target.port;
     first_accepted_socks_address(&target.host, &addresses, move |ip| {

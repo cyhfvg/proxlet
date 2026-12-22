@@ -335,9 +335,30 @@ fn log_stdio(cli: &Cli) -> Result<Stdio> {
 /// ```
 fn wait_until_ready(pid: u32) -> Result<SocketAddr> {
     let status_file = status_file_for(pid);
+    let result = wait_until_ready_inner(pid, &status_file);
+    let _ = std::fs::remove_file(&status_file);
+    result
+}
+
+/// Poll the daemon status file until the child reports ready or fails.
+///
+/// # Parameters
+///
+/// * `pid` - PID of the spawned child whose status file is read.
+/// * `status_file` - Temporary status file written by the child.
+///
+/// # Returns
+///
+/// Returns the bound listen address.
+///
+/// # Errors
+///
+/// Returns an error when the child fails, exits early, or does not report
+/// within [`STARTUP_TIMEOUT`].
+fn wait_until_ready_inner(pid: u32, status_file: &std::path::Path) -> Result<SocketAddr> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
-        if let Ok(text) = std::fs::read_to_string(&status_file) {
+        if let Ok(text) = std::fs::read_to_string(status_file) {
             let line = text.lines().next().unwrap_or_default().to_owned();
             if line.is_empty() {
                 if child_exited(pid) {

@@ -10,6 +10,11 @@ use crate::connector::{BoxStream, with_timeout};
 
 use super::{MAX_HEADER_SIZE, read_header};
 
+/// Largest request or response body accepted by the one-shot forwarder.
+const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest accepted HTTP chunk payload.
+const MAX_CHUNK_BYTES: u64 = 1024 * 1024;
+
 const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
@@ -82,7 +87,7 @@ pub(super) async fn exchange(
         if body_is_framed(&response.headers) {
             forward_framed_body(remote, client, &response.headers).await?;
         } else {
-            tokio::io::copy(remote, client).await?;
+            copy_until_eof_limited(remote, client, MAX_BODY_BYTES).await?;
         }
     }
     Ok(())
@@ -410,6 +415,9 @@ fn content_length(headers: &[(String, String)]) -> Result<Option<u64>> {
         let parsed = value
             .parse::<u64>()
             .map_err(|_| anyhow::anyhow!("invalid Content-Length"))?;
+        if parsed > MAX_BODY_BYTES {
+            bail!("HTTP message body exceeds {MAX_BODY_BYTES} bytes");
+        }
         if let Some(previous) = found
             && previous != parsed
         {
@@ -476,6 +484,47 @@ async fn forward_framed_body(
 /// ```ignore
 /// copy_exact(&mut from, &mut to, 4).await?;
 /// ```
+/// Copy until EOF, rejecting a body larger than `limit`.
+///
+/// # Parameters
+///
+/// * `from` - Source stream.
+/// * `to` - Destination stream.
+/// * `limit` - Maximum accepted byte count.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after the source reaches EOF within `limit`.
+///
+/// # Errors
+///
+/// Returns an error when the body exceeds `limit` or I/O fails.
+///
+/// # Examples
+///
+/// ```ignore
+/// copy_until_eof_limited(&mut from, &mut to, 64 * 1024 * 1024).await?;
+/// ```
+async fn copy_until_eof_limited(
+    from: &mut BoxStream,
+    to: &mut BoxStream,
+    limit: u64,
+) -> Result<()> {
+    let mut copied = 0_u64;
+    let mut buf = [0_u8; 8192];
+    loop {
+        let read = from.read(&mut buf).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        copied = copied.saturating_add(read as u64);
+        if copied > limit {
+            bail!("HTTP message body exceeds {limit} bytes");
+        }
+        to.write_all(&buf[..read]).await?;
+    }
+}
+
 async fn copy_exact(from: &mut BoxStream, to: &mut BoxStream, mut remaining: u64) -> Result<()> {
     let mut buf = [0_u8; 8192];
     while remaining > 0 {
@@ -511,6 +560,7 @@ async fn copy_exact(from: &mut BoxStream, to: &mut BoxStream, mut remaining: u64
 /// forward_chunked_body(&mut from, &mut to).await?;
 /// ```
 async fn forward_chunked_body(from: &mut BoxStream, to: &mut BoxStream) -> Result<()> {
+    let mut total = 0_u64;
     loop {
         let line = read_crlf_line(from).await?;
         to.write_all(&line).await?;
@@ -518,6 +568,13 @@ async fn forward_chunked_body(from: &mut BoxStream, to: &mut BoxStream) -> Resul
         let size_text = size_text.trim().split(';').next().unwrap_or("").trim();
         let size = u64::from_str_radix(size_text, 16)
             .map_err(|_| anyhow::anyhow!("invalid HTTP chunk size"))?;
+        if size > MAX_CHUNK_BYTES {
+            bail!("HTTP chunk exceeds {MAX_CHUNK_BYTES} bytes");
+        }
+        total = total.saturating_add(size);
+        if total > MAX_BODY_BYTES {
+            bail!("HTTP message body exceeds {MAX_BODY_BYTES} bytes");
+        }
         if size == 0 {
             loop {
                 let trailer = read_crlf_line(from).await?;

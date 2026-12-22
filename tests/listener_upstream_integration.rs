@@ -291,6 +291,9 @@ async fn start_proxlet_with_aes_secret(
         log_file: None,
         pid_file: None,
         connect_timeout: 10,
+        max_connections: 1024,
+        idle_timeout: 0,
+        mcp: false,
     };
     let task = tokio::spawn(async move {
         proxlet::run(cli).await.expect("proxlet listener failed");
