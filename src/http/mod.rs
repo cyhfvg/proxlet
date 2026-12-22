@@ -37,6 +37,8 @@ pub(super) const MAX_HEADER_SIZE: usize = 64 * 1024;
 /// Returns an error when request parsing, authentication response writing,
 /// target connection, header rewriting, relay, or the closing shutdown fails.
 /// A non-CONNECT `https://` absolute-form request is rejected before dialing.
+/// An HTTP/1.1 `Expect` value other than `100-continue` is rejected with 417
+/// before dialing.
 ///
 /// # Examples
 ///
@@ -124,6 +126,18 @@ pub async fn serve(
         .await?;
         return Ok(());
     }
+    if !request.method.eq_ignore_ascii_case("CONNECT")
+        && forward::unsupported_expect(&request.version, &request.headers)
+    {
+        crate::access::record(peer, protocol, None, "bad-request");
+        with_timeout(
+            connector.connect_timeout(),
+            "417 response",
+            camouflage::write_proxy_status(&mut client, "417 Expectation Failed"),
+        )
+        .await?;
+        bail!("unsupported HTTP Expect");
+    }
     if !request.method.eq_ignore_ascii_case("CONNECT") && uri_scheme_is(&request.uri, "https") {
         let logged = request.target().ok().map(|target| target.authority());
         crate::access::record(peer, protocol, logged.as_deref(), "bad-request");
@@ -205,9 +219,12 @@ pub async fn serve(
     if let Err(error) = forward::exchange(
         &mut client,
         &mut remote,
-        &request.method,
-        &request.headers,
-        &origin_header,
+        &forward::ForwardedRequest {
+            method: &request.method,
+            version: &request.version,
+            headers: &request.headers,
+            origin_header: &origin_header,
+        },
         connector.connect_timeout(),
         connector.idle_timeout(),
     )

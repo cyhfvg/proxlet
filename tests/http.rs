@@ -685,3 +685,172 @@ async fn slow_http_body_progress_resets_idle_timeout() {
     proxy_task.await.expect("proxy task").expect("proxy result");
     assert!(response.ends_with(b"\r\n\r\nOK"), "{response:?}");
 }
+
+#[tokio::test]
+async fn expect_100_continue_unblocks_a_waiting_client() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+    let origin_addr = origin.local_addr().expect("origin address");
+    let origin_task = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.expect("origin accept");
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0_u8; 1];
+            stream.read_exact(&mut byte).await.expect("origin request");
+            header.push(byte[0]);
+        }
+        let mut body = [0_u8; 5];
+        stream.read_exact(&mut body).await.expect("origin body");
+        assert_eq!(&body, b"hello");
+        let text = String::from_utf8(header).expect("UTF-8");
+        assert!(!text.to_ascii_lowercase().contains("expect:"), "{text}");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            .await
+            .expect("origin response");
+    });
+    let (mut caller, proxy_client) = tokio::io::duplex(4096);
+    let connector = Arc::new(Connector::new(None, None).expect("connector"));
+    let proxy_task = tokio::spawn(async move {
+        proxlet::http::serve(
+            Box::new(proxy_client),
+            &[],
+            connector,
+            None,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            "http",
+        )
+        .await
+    });
+    caller
+        .write_all(
+            format!(
+                "POST http://{origin_addr}/upload HTTP/1.1\r\nHost: {origin_addr}\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("proxy request");
+    let mut interim = [0_u8; 25];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        caller.read_exact(&mut interim),
+    )
+    .await
+    .expect("100 Continue timed out")
+    .expect("100 Continue");
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    caller.write_all(b"hello").await.expect("body");
+    caller.shutdown().await.expect("request shutdown");
+    let mut response = Vec::new();
+    caller
+        .read_to_end(&mut response)
+        .await
+        .expect("proxy response");
+    origin_task.await.expect("origin task");
+    proxy_task.await.expect("proxy task").expect("proxy result");
+    assert!(response.ends_with(b"\r\n\r\nOK"), "{response:?}");
+}
+
+#[tokio::test]
+async fn unsupported_expect_returns_417() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+    let origin_addr = origin.local_addr().expect("origin address");
+    let (mut caller, proxy_client) = tokio::io::duplex(4096);
+    let connector = Arc::new(Connector::new(None, None).expect("connector"));
+    let proxy_task = tokio::spawn(async move {
+        proxlet::http::serve(
+            Box::new(proxy_client),
+            &[],
+            connector,
+            None,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            "http",
+        )
+        .await
+    });
+    caller
+        .write_all(
+            format!(
+                "POST http://{origin_addr}/upload HTTP/1.1\r\nHost: {origin_addr}\r\nExpect: fancy\r\nContent-Length: 0\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("proxy request");
+    caller.shutdown().await.expect("request shutdown");
+    let mut response = Vec::new();
+    caller
+        .read_to_end(&mut response)
+        .await
+        .expect("proxy response");
+    let error = proxy_task.await.expect("proxy task").expect_err("417");
+    assert!(
+        error.to_string().contains("unsupported HTTP Expect"),
+        "{error}"
+    );
+    assert!(
+        response.starts_with(b"HTTP/1.1 417 Expectation Failed\r\n"),
+        "{response:?}"
+    );
+    let accepted =
+        tokio::time::timeout(std::time::Duration::from_millis(50), origin.accept()).await;
+    assert!(accepted.is_err(), "unsupported Expect reached the origin");
+}
+
+#[tokio::test]
+async fn origin_101_is_forwarded_as_the_final_response() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+    let origin_addr = origin.local_addr().expect("origin address");
+    let origin_task = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.expect("origin accept");
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0_u8; 1];
+            stream.read_exact(&mut byte).await.expect("origin request");
+            header.push(byte[0]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            .await
+            .expect("origin response");
+    });
+    let (mut caller, proxy_client) = tokio::io::duplex(4096);
+    let connector = Arc::new(
+        Connector::new(None, None)
+            .expect("connector")
+            .with_connect_timeout(std::time::Duration::from_secs(2)),
+    );
+    let proxy_task = tokio::spawn(async move {
+        proxlet::http::serve(
+            Box::new(proxy_client),
+            &[],
+            connector,
+            None,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            "http",
+        )
+        .await
+    });
+    caller
+        .write_all(
+            format!("GET http://{origin_addr}/chat HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .expect("proxy request");
+    caller.shutdown().await.expect("request shutdown");
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        caller.read_to_end(&mut response),
+    )
+    .await
+    .expect("101 response timed out")
+    .expect("proxy response");
+    origin_task.await.expect("origin task");
+    proxy_task.await.expect("proxy task").expect("proxy result");
+    assert!(
+        response.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"),
+        "{response:?}"
+    );
+}

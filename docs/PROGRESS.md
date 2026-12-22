@@ -181,6 +181,12 @@ Last updated: 2026-12-23
 - `--mcp` rejects a header line longer than 8 KiB and a body larger than
   1 MiB.
 - `--log-file` and `--pid-file` refuse a symlink and do not follow it.
+- HTTP/1.1 `Expect: 100-continue` is answered with `100 Continue` before
+  the request body is read. Any other `Expect` value is rejected with 417
+  before the origin is dialed.
+- Origin `100`, `102`, and `103` responses are skipped. `101 Switching
+  Protocols` is forwarded as the final response. More than 8 interim
+  informational responses fail the exchange.
 - Crate version is 0.3.1.
 - CI and release scripts load `scripts/ci.env` and write one log file per
   process. An existing log path is not truncated. See [ci.md](ci.md).

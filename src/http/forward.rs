@@ -16,6 +16,9 @@ const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CHUNK_BYTES: u64 = 1024 * 1024;
 /// Largest accepted chunked trailer block.
 const MAX_TRAILER_BYTES: u64 = 64 * 1024;
+/// Largest number of origin 100/102/103 responses skipped before the final status.
+const MAX_INFORMATIONAL_RESPONSES: usize = 8;
+const CONTINUE_RESPONSE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 const HOP_BY_HOP: &[&str] = &[
     "connection",
@@ -29,15 +32,25 @@ const HOP_BY_HOP: &[&str] = &[
     "upgrade",
 ];
 
+/// One rewritten request ready to forward to an origin or HTTP upstream.
+pub(super) struct ForwardedRequest<'a> {
+    /// Client request method. `HEAD` responses have no body.
+    pub method: &'a str,
+    /// Client HTTP version. `HTTP/1.1` may send `Expect`.
+    pub version: &'a str,
+    /// Original request headers, used to frame the body and honor `Expect`.
+    pub headers: &'a [(String, String)],
+    /// Rewritten request header, including the blank line.
+    pub origin_header: &'a [u8],
+}
+
 /// Forward one absolute-form request and the matching origin response.
 ///
 /// # Parameters
 ///
 /// * `client` - Proxy client. Bytes after this request are left unread.
 /// * `remote` - Origin connection.
-/// * `method` - Client request method. `HEAD` responses have no body.
-/// * `request_headers` - Original request headers, used only to frame the body.
-/// * `origin_header` - Rewritten origin-form request header, including the blank line.
+/// * `request` - Method, version, original headers, and rewritten header.
 /// * `timeout` - Deadline for the origin request header write and each origin
 ///   response header read.
 /// * `idle` - Idle deadline for body copies. `None` leaves a stalled body
@@ -49,39 +62,64 @@ const HOP_BY_HOP: &[&str] = &[
 ///
 /// # Errors
 ///
-/// Returns an error when body forwarding or the origin response fails, or when
-/// a body copy stays idle longer than `idle`.
+/// Returns an error when `Expect` is unsupported, body forwarding or the
+/// origin response fails, a body copy stays idle longer than `idle`, or the
+/// origin sends more than [`MAX_INFORMATIONAL_RESPONSES`] interim responses.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// forward::exchange(&mut client, &mut remote, &method, &headers, &origin_header, timeout, idle).await?;
+/// forward::exchange(&mut client, &mut remote, &request, timeout, idle).await?;
 /// ```
 pub(super) async fn exchange(
     client: &mut BoxStream,
     remote: &mut BoxStream,
-    method: &str,
-    request_headers: &[(String, String)],
-    origin_header: &[u8],
+    request: &ForwardedRequest<'_>,
     timeout: Duration,
     idle: Option<Duration>,
 ) -> Result<()> {
+    match client_expectation(request.version, request.headers) {
+        Expectation::None => {}
+        Expectation::Continue => {
+            with_timeout(timeout, "100 Continue", async {
+                client.write_all(CONTINUE_RESPONSE).await?;
+                client.flush().await?;
+                Ok::<(), std::io::Error>(())
+            })
+            .await?;
+        }
+        Expectation::Unsupported => {
+            with_timeout(
+                timeout,
+                "417 response",
+                crate::camouflage::write_proxy_status(client, "417 Expectation Failed"),
+            )
+            .await?;
+            bail!("unsupported HTTP Expect");
+        }
+    }
     with_timeout(timeout, "origin request header", async {
-        remote.write_all(origin_header).await?;
+        remote.write_all(request.origin_header).await?;
         Ok::<(), std::io::Error>(())
     })
     .await?;
-    forward_framed_body(client, remote, request_headers, idle).await?;
+    forward_framed_body(client, remote, request.headers, idle).await?;
     with_idle(idle, "origin request flush", remote.flush()).await?;
-    // 请求体已经写完. 1xx 没有正文, 读到最终响应再写回客户端.
-    // 每一次响应头读取用全新超时. 正文拷贝使用 idle, 不使用 handshake 超时.
+    // 请求体已经写完. 100/102/103 没有正文, 读到最终响应再写回客户端.
+    // 101 是最终响应, 不能再等下一条. 每一次响应头读取用全新超时.
+    let mut informational = 0_usize;
     let response = loop {
         let header =
             with_timeout(timeout, "origin response header", read_header(remote, &[])).await?;
         let response = Response::parse(&header)?;
-        if response.status / 100 != 1 {
-            break response;
+        if is_interim_informational(response.status) {
+            informational = informational.saturating_add(1);
+            if informational > MAX_INFORMATIONAL_RESPONSES {
+                bail!("origin sent too many informational responses");
+            }
+            continue;
         }
+        break response;
     };
     with_timeout(
         timeout,
@@ -89,7 +127,7 @@ pub(super) async fn exchange(
         client.write_all(&response.connection_close_header()),
     )
     .await?;
-    if response.has_body(method) {
+    if response.has_body(request.method) {
         if body_is_framed(&response.headers) {
             forward_framed_body(remote, client, &response.headers, idle).await?;
         } else {
@@ -788,6 +826,119 @@ async fn read_crlf_line(stream: &mut BoxStream, idle: Option<Duration>) -> Resul
             bail!("HTTP line exceeds {MAX_HEADER_SIZE} bytes");
         }
     }
+}
+
+/// Client `Expect` handling for one forwarded request.
+enum Expectation {
+    /// No `Expect` header, or an HTTP/1.0 request whose `Expect` is ignored.
+    None,
+    /// HTTP/1.1 `Expect: 100-continue`. The proxy writes `100 Continue`.
+    Continue,
+    /// An `Expect` value other than `100-continue`.
+    Unsupported,
+}
+
+/// Decide how to handle a client `Expect` header.
+///
+/// # Parameters
+///
+/// * `version` - Request HTTP version token.
+/// * `headers` - Parsed request headers.
+///
+/// # Returns
+///
+/// Returns [`Expectation::Continue`] when an HTTP/1.1 request asks only for
+/// `100-continue`. HTTP/1.0 `Expect` is ignored. Any other expectation is
+/// [`Expectation::Unsupported`].
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```ignore
+/// let action = client_expectation("HTTP/1.1", &headers);
+/// ```
+fn client_expectation(version: &str, headers: &[(String, String)]) -> Expectation {
+    if !version.eq_ignore_ascii_case("HTTP/1.1") {
+        return Expectation::None;
+    }
+    let mut saw_continue = false;
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("Expect") {
+            continue;
+        }
+        for token in value.split(',') {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if token.eq_ignore_ascii_case("100-continue") {
+                saw_continue = true;
+            } else {
+                return Expectation::Unsupported;
+            }
+        }
+    }
+    if saw_continue {
+        Expectation::Continue
+    } else {
+        Expectation::None
+    }
+}
+
+/// Report whether a request carries an `Expect` value the proxy will not honor.
+///
+/// # Parameters
+///
+/// * `version` - Request HTTP version token.
+/// * `headers` - Parsed request headers.
+///
+/// # Returns
+///
+/// Returns `true` when an HTTP/1.1 request names an expectation other than
+/// `100-continue`. The caller can reject that request before dialing.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```ignore
+/// assert!(unsupported_expect("HTTP/1.1", &[("Expect".to_owned(), "fancy".to_owned())]));
+/// ```
+pub(super) fn unsupported_expect(version: &str, headers: &[(String, String)]) -> bool {
+    matches!(
+        client_expectation(version, headers),
+        Expectation::Unsupported
+    )
+}
+
+/// Report whether an origin status is an interim informational response.
+///
+/// # Parameters
+///
+/// * `status` - Origin status code.
+///
+/// # Returns
+///
+/// Returns `true` for 100, 102, and 103. `101 Switching Protocols` is a final
+/// response and returns `false`.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```ignore
+/// assert!(is_interim_informational(100));
+/// assert!(!is_interim_informational(101));
+/// ```
+fn is_interim_informational(status: u16) -> bool {
+    matches!(status, 100 | 102 | 103)
 }
 
 /// Keep the client path and query when rewriting absolute-form to origin-form.

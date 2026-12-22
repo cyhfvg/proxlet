@@ -78,9 +78,12 @@ pub(super) async fn try_forward(
     if let Err(error) = forward::exchange(
         client,
         &mut remote,
-        &request.method,
-        &request.headers,
-        &header,
+        &forward::ForwardedRequest {
+            method: &request.method,
+            version: &request.version,
+            headers: &request.headers,
+            origin_header: &header,
+        },
         connector.connect_timeout(),
         connector.idle_timeout(),
     )

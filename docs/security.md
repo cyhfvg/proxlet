@@ -1,6 +1,6 @@
 # Security notes
 
-Last updated: 2026-12-22
+Last updated: 2026-12-23
 
 ## Listener exposure
 
@@ -46,6 +46,11 @@ value is not forwarded.
 `Content-Length` and chunked bodies are capped at 64 MiB, one chunk
 is capped at 1 MiB, and chunked trailers are capped at 64 KiB.
 When `--idle-timeout` is set, a stalled body copy is closed.
+An HTTP/1.1 request with `Expect: 100-continue` receives `100 Continue`
+before the body is read. Any other `Expect` value is rejected with 417
+before the origin is dialed. Origin `100`, `102`, and `103` responses
+are skipped, up to 8 interim responses. `101 Switching Protocols` is
+forwarded as the final response.
 
 ## Daemon log and pid files
 

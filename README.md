@@ -20,6 +20,7 @@ proxy endpoint and optionally routing traffic through an upstream proxy.
 - Serves an MCP stdio interface with `--mcp`.
 - Enables `TCP_NODELAY` on accepted client sockets and outbound TCP connections.
 - Relays tunnel bytes with tokio's default 8 KiB buffers. A 256 KiB bidirectional loopback benchmark did not show a clear gain from larger buffers.
+- Answers HTTP/1.1 `Expect: 100-continue` with `100 Continue` before reading the body. Any other `Expect` value is rejected with 417. An origin `101` response is forwarded as the final status.
 - Ships as a single executable for easy deployment.
 
 ## Installation
