@@ -92,10 +92,11 @@ fn wait_connect(port: u16) {
 
 fn assert_not_listening(port: u16) {
     thread::sleep(Duration::from_millis(50));
-    assert!(
-        TcpStream::connect(("127.0.0.1", port)).is_err(),
-        "port {port} is listening"
-    );
+    // Binding proves the failed start did not keep the port. A connect check
+    // races with other tests that reuse the released ephemeral port.
+    TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|error| {
+        panic!("port {port} is listening: {error}");
+    });
 }
 
 #[test]
