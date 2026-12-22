@@ -67,14 +67,9 @@ pub fn serve_stdio() -> Result<()> {
 fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>> {
     let mut content_length = None;
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
+        let Some(line) = read_header_line(reader)? else {
             return Ok(None);
-        }
-        if line.len() > MAX_MCP_HEADER_LINE {
-            anyhow::bail!("MCP header line exceeds {MAX_MCP_HEADER_LINE} bytes");
-        }
+        };
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             break;
@@ -99,6 +94,54 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>> {
     let mut body = vec![0_u8; length];
     reader.read_exact(&mut body)?;
     Ok(Some(serde_json::from_slice(&body)?))
+}
+
+/// Read one MCP header line without buffering past the line limit.
+///
+/// # Parameters
+///
+/// * `reader` - Buffered stdin.
+///
+/// # Returns
+///
+/// Returns the line including its trailing newline, or `None` at EOF before
+/// any byte of a new line.
+///
+/// # Errors
+///
+/// Returns an error when the line exceeds [`MAX_MCP_HEADER_LINE`], the stream
+/// ends mid-line, the bytes are not UTF-8, or I/O fails.
+///
+/// # Examples
+///
+/// ```ignore
+/// let line = read_header_line(&mut reader)?;
+/// ```
+fn read_header_line(reader: &mut impl BufRead) -> Result<Option<String>> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            anyhow::bail!("MCP header line ended early");
+        }
+        if let Some(offset) = available.iter().position(|byte| *byte == b'\n') {
+            if line.len() + offset + 1 > MAX_MCP_HEADER_LINE {
+                anyhow::bail!("MCP header line exceeds {MAX_MCP_HEADER_LINE} bytes");
+            }
+            line.extend_from_slice(&available[..=offset]);
+            reader.consume(offset + 1);
+            return Ok(Some(String::from_utf8(line)?));
+        }
+        if line.len() + available.len() > MAX_MCP_HEADER_LINE {
+            anyhow::bail!("MCP header line exceeds {MAX_MCP_HEADER_LINE} bytes");
+        }
+        let count = available.len();
+        line.extend_from_slice(available);
+        reader.consume(count);
+    }
 }
 
 /// Write one Content-Length framed JSON-RPC message.
@@ -355,5 +398,23 @@ mod tests {
         let mut reader = std::io::Cursor::new(&input[..]);
         let error = read_frame(&mut reader).expect_err("huge frame");
         assert!(error.to_string().contains("MCP frame exceeds"), "{error}");
+    }
+
+    #[test]
+    fn oversized_header_line_is_rejected_before_the_newline() {
+        let mut input = vec![b'A'; MAX_MCP_HEADER_LINE + 1];
+        let mut reader = std::io::Cursor::new(&input[..]);
+        let error = read_frame(&mut reader).expect_err("huge header");
+        assert!(
+            error.to_string().contains("MCP header line exceeds"),
+            "{error}"
+        );
+        input.push(b'\n');
+        let mut reader = std::io::Cursor::new(&input[..]);
+        let error = read_frame(&mut reader).expect_err("huge header line");
+        assert!(
+            error.to_string().contains("MCP header line exceeds"),
+            "{error}"
+        );
     }
 }

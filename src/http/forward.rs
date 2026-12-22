@@ -135,6 +135,81 @@ async fn with_idle<T>(
     }
 }
 
+/// Write every byte, restarting the idle deadline after each partial write.
+///
+/// # Parameters
+///
+/// * `to` - Destination stream.
+/// * `bytes` - Bytes to write.
+/// * `idle` - Idle deadline for each write attempt.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after every byte is accepted.
+///
+/// # Errors
+///
+/// Returns an error when a write fails, a write accepts no bytes, or one
+/// write stays idle longer than `idle`.
+///
+/// # Examples
+///
+/// ```ignore
+/// write_all_idle(&mut to, b"body", idle).await?;
+/// ```
+async fn write_all_idle(
+    to: &mut BoxStream,
+    mut bytes: &[u8],
+    idle: Option<Duration>,
+) -> Result<()> {
+    while !bytes.is_empty() {
+        let written = with_idle(idle, "HTTP body write", to.write(bytes)).await?;
+        if written == 0 {
+            bail!("HTTP body write returned zero");
+        }
+        bytes = &bytes[written..];
+    }
+    Ok(())
+}
+
+/// Read an exact number of bytes, restarting the idle deadline after progress.
+///
+/// # Parameters
+///
+/// * `from` - Source stream.
+/// * `buf` - Destination buffer to fill.
+/// * `idle` - Idle deadline for each read attempt.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after `buf` is full.
+///
+/// # Errors
+///
+/// Returns an error when the source ends early, a read fails, or one read
+/// stays idle longer than `idle`.
+///
+/// # Examples
+///
+/// ```ignore
+/// read_exact_idle(&mut from, &mut buf, idle).await?;
+/// ```
+async fn read_exact_idle(
+    from: &mut BoxStream,
+    buf: &mut [u8],
+    idle: Option<Duration>,
+) -> Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let read = with_idle(idle, "HTTP body read", from.read(&mut buf[filled..])).await?;
+        if read == 0 {
+            bail!("HTTP message body ended early");
+        }
+        filled += read;
+    }
+    Ok(())
+}
+
 /// Append end-to-end headers, an optional Host, and `Connection: close`.
 ///
 /// # Parameters
@@ -548,7 +623,7 @@ async fn copy_until_eof_limited(
         if copied > limit {
             bail!("HTTP message body exceeds {limit} bytes");
         }
-        with_idle(idle, "HTTP body write", to.write_all(&buf[..read])).await?;
+        write_all_idle(to, &buf[..read], idle).await?;
     }
 }
 
@@ -588,7 +663,7 @@ async fn copy_exact(
         if read == 0 {
             bail!("HTTP message body ended early");
         }
-        with_idle(idle, "HTTP body write", to.write_all(&buf[..read])).await?;
+        write_all_idle(to, &buf[..read], idle).await?;
         remaining -= read as u64;
     }
     Ok(())
@@ -624,7 +699,7 @@ async fn forward_chunked_body(
     let mut total = 0_u64;
     loop {
         let line = read_crlf_line(from, idle).await?;
-        with_idle(idle, "HTTP chunk write", to.write_all(&line)).await?;
+        write_all_idle(to, &line, idle).await?;
         let size_text = std::str::from_utf8(&line)?;
         let size_text = size_text.trim().split(';').next().unwrap_or("").trim();
         let size = u64::from_str_radix(size_text, 16)
@@ -644,7 +719,7 @@ async fn forward_chunked_body(
                 if trailers > MAX_TRAILER_BYTES {
                     bail!("HTTP trailers exceed {MAX_TRAILER_BYTES} bytes");
                 }
-                with_idle(idle, "HTTP trailer write", to.write_all(&trailer)).await?;
+                write_all_idle(to, &trailer, idle).await?;
                 if trailer == b"\r\n" {
                     return Ok(());
                 }
@@ -652,11 +727,11 @@ async fn forward_chunked_body(
         }
         copy_exact(from, to, size, idle).await?;
         let mut crlf = [0_u8; 2];
-        with_idle(idle, "HTTP chunk delimiter", from.read_exact(&mut crlf)).await?;
+        read_exact_idle(from, &mut crlf, idle).await?;
         if &crlf != b"\r\n" {
             bail!("HTTP chunk missing CRLF");
         }
-        with_idle(idle, "HTTP chunk delimiter write", to.write_all(&crlf)).await?;
+        write_all_idle(to, &crlf, idle).await?;
     }
 }
 
@@ -683,17 +758,27 @@ async fn forward_chunked_body(
 /// ```
 async fn read_crlf_line(stream: &mut BoxStream, idle: Option<Duration>) -> Result<Vec<u8>> {
     // 块读多出来的是 chunk data, 必须交还, 否则后面的 read_exact 会丢字节.
-    match idle {
-        None => crate::bufio::read_until(stream, &[], b"\r\n", MAX_HEADER_SIZE, "HTTP line").await,
-        Some(idle) => match tokio::time::timeout(
-            idle,
-            crate::bufio::read_until(stream, &[], b"\r\n", MAX_HEADER_SIZE, "HTTP line"),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => bail!("HTTP line idle timeout"),
-        },
+    // 每一次成功读到的字节都会重新开始 idle, 慢但还在传输的行不会被整行超时关掉.
+    let mut buf = Vec::new();
+    loop {
+        let mut chunk = [0_u8; 1024];
+        let read = with_idle(idle, "HTTP line", stream.read(&mut chunk)).await?;
+        if read == 0 {
+            bail!("HTTP line ended early");
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(end) = buf.windows(2).position(|window| window == b"\r\n") {
+            let line_end = end + 2;
+            if line_end > MAX_HEADER_SIZE {
+                bail!("HTTP line exceeds {MAX_HEADER_SIZE} bytes");
+            }
+            let tail = buf.split_off(line_end);
+            crate::bufio::unread(stream, &tail);
+            return Ok(buf);
+        }
+        if buf.len() > MAX_HEADER_SIZE {
+            bail!("HTTP line exceeds {MAX_HEADER_SIZE} bytes");
+        }
     }
 }
 

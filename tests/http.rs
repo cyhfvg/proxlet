@@ -464,3 +464,66 @@ async fn stalled_http_body_honors_idle_timeout() {
     assert!(error.to_string().contains("idle timeout"), "{error}");
     origin_task.abort();
 }
+
+#[tokio::test]
+async fn slow_http_body_progress_resets_idle_timeout() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+    let origin_addr = origin.local_addr().expect("origin address");
+    let origin_task = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.expect("origin accept");
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0_u8; 1];
+            stream.read_exact(&mut byte).await.expect("origin request");
+            header.push(byte[0]);
+        }
+        let mut body = [0_u8; 4];
+        stream.read_exact(&mut body).await.expect("origin body");
+        assert_eq!(&body, b"data");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            .await
+            .expect("origin response");
+    });
+    let (mut caller, proxy_client) = tokio::io::duplex(4096);
+    let connector = Arc::new(
+        Connector::new(None, None)
+            .expect("connector")
+            .with_idle_timeout(Some(std::time::Duration::from_millis(250))),
+    );
+    let proxy_task = tokio::spawn(async move {
+        proxlet::http::serve(
+            Box::new(proxy_client),
+            &[],
+            connector,
+            None,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            "http",
+        )
+        .await
+    });
+    caller
+        .write_all(
+            format!(
+                "POST http://{origin_addr}/upload HTTP/1.1\r\nHost: {origin_addr}\r\nContent-Length: 4\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("proxy request");
+    for byte in b"data" {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        caller.write_all(&[*byte]).await.expect("body byte");
+    }
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        caller.read_to_end(&mut response),
+    )
+    .await
+    .expect("response timed out")
+    .expect("proxy response");
+    origin_task.await.expect("origin task");
+    proxy_task.await.expect("proxy task").expect("proxy result");
+    assert!(response.ends_with(b"\r\n\r\nOK"), "{response:?}");
+}

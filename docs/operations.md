@@ -11,8 +11,8 @@ Last updated: 2026-12-22
   seconds with no relayed bytes. A partial write resets the deadline.
   Each direction copies independently, so a slow write does not pause
   reverse traffic. The same deadline also closes a stalled HTTP request
-  or response body copy. The default `0` leaves tunnels and body copies
-  unbounded.
+  or response body copy. A partial body read or write resets that
+  deadline. The default `0` leaves tunnels and body copies unbounded.
 - `--connect-timeout <SECS>` still bounds DNS, dials, and handshakes only.
 
 ## Shutdown
