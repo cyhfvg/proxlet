@@ -187,6 +187,6 @@ Last updated: 2026-12-23
 - Origin `100`, `102`, and `103` responses are skipped. `101 Switching
   Protocols` is forwarded as the final response. More than 8 interim
   informational responses fail the exchange.
-- Crate version is 0.3.1.
+- Crate version is 0.3.2.
 - CI and release scripts load `scripts/ci.env` and write one log file per
   process. An existing log path is not truncated. See [ci.md](ci.md).

@@ -290,7 +290,7 @@ Stop-Process -Id <PID> -Force
 | `--tls-cert <FILE>` | HTTPS 模式使用的证书文件 |
 | `--tls-key <FILE>` | HTTPS 模式使用的私钥文件 |
 
-运行 `proxlet --help` 可查看完整的命令行帮助。`proxlet --version` 打印版本号。当前版本是 0.3.1。
+运行 `proxlet --help` 可查看完整的命令行帮助。`proxlet --version` 打印版本号。当前版本是 0.3.2。
 
 文档索引见 [docs/README.md](docs/README.md)。
 
