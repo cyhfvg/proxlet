@@ -20,7 +20,9 @@ use crate::cli::Cli;
 use crate::connector::Connector;
 
 mod args;
+mod files;
 use args::background_args;
+use files::open_daemon_output;
 
 const READY_PREFIX: &str = "ready ";
 const ERROR_PREFIX: &str = "error ";
@@ -510,10 +512,7 @@ fn log_stdio(cli: &Cli) -> Result<Stdio> {
     let Some(path) = &cli.log_file else {
         return Ok(Stdio::null());
     };
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let file = open_daemon_output(path, true)
         .with_context(|| format!("could not open {}", path.display()))?;
     Ok(Stdio::from(file))
 }
@@ -630,11 +629,7 @@ fn parse_status(line: &str) -> Result<SocketAddr> {
 /// write_pid_file(Path::new("/tmp/proxlet.pid"), child.id())?;
 /// ```
 fn write_pid_file(path: &Path, pid: u32) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)
+    let mut file = open_daemon_output(path, false)
         .with_context(|| format!("could not open {}", path.display()))?;
     #[cfg(unix)]
     {

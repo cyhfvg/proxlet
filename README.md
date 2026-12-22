@@ -77,9 +77,13 @@ first resolved address and prints any unused results. An IPv6 authority must
 be bracketed; an unbracketed address is rejected instead of using the default
 port.
 HTTP forward-proxy requests are forwarded once and then closed. Path and query
-are copied unchanged. A header name or value containing CR, LF, or NUL is
-rejected with 400 and the connection is closed. It is not rewritten or
-forwarded. `Host` is rewritten to the target authority and hop-by-hop
+are copied unchanged. A method, request-target, version, header name, or
+header value containing a control character is rejected with 400 and the
+connection is closed. It is not rewritten or forwarded. A horizontal tab in a
+header value is allowed. An origin response that contains a control character
+other than a horizontal tab in the reason phrase or a header value is not
+written back to the client. `Host`
+is rewritten to the target authority and hop-by-hop
 headers are not forwarded. `CONNECT` tunnels are unchanged. A target host
 containing a control character is rejected and is not spliced into an upstream
 `CONNECT` request. A non-CONNECT `https://` absolute-form request is rejected
@@ -239,7 +243,8 @@ behind.
 
 `--log-file` and `--pid-file` both require `--daemon`. Without `--log-file`,
 child logs are discarded. The pid file is written only after the listener is
-bound.
+bound. Those paths must be regular files. A symlink is refused and is not
+followed.
 
 Each listener attempt also writes one access line to stdout, which
 `--log-file` captures:

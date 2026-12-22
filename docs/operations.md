@@ -21,6 +21,11 @@ SIGINT, and SIGTERM on Unix, stop accepting new clients. In-flight
 connections drain for up to `--connect-timeout` seconds. Remaining tasks
 are then aborted. `kill <PID>` is enough for a normal stop.
 
+## Daemon log and pid files
+
+`--log-file` and `--pid-file` open a regular file and refuse a symlink or
+another non-regular path. The parent does not follow those links.
+
 ## Daemon status files
 
 The parent creates a private mode 0700 directory in the temp directory and

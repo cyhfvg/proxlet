@@ -305,6 +305,14 @@ impl Response {
                 .ok_or_else(|| anyhow::anyhow!("invalid HTTP header line"))?;
             headers.push((name.trim().to_owned(), value.trim().to_owned()));
         }
+        if super::chain::has_forbidden_control(&status_line, true)
+            || headers.iter().any(|(name, value)| {
+                super::chain::has_control_char(name)
+                    || super::chain::has_forbidden_control(value, true)
+            })
+        {
+            bail!("HTTP response contains a control character");
+        }
         Ok(Self {
             status_line,
             status,
