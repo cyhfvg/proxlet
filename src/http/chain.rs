@@ -102,7 +102,7 @@ pub(super) async fn try_forward(
 ///
 /// * `request` - Client request. The request-target is copied unchanged.
 /// * `authority` - Destination authority written as `Host`.
-/// * `authorization` - Optional `Basic` value. It must not contain CR, LF, or NUL.
+/// * `authorization` - Optional `Basic` value. It must not contain a control character.
 ///
 /// # Returns
 ///
@@ -134,11 +134,11 @@ fn absolute_form_header(
     rewritten.into_bytes()
 }
 
-/// Report whether a header value contains CR, LF, or NUL.
+/// Report whether text contains a control character.
 ///
 /// # Parameters
 ///
-/// * `value` - Header value that would be spliced into an upstream request.
+/// * `value` - Header, method, URI, or version text that would be forwarded.
 ///
 /// # Returns
 ///
@@ -153,13 +153,11 @@ fn absolute_form_header(
 /// ```text
 /// has_control_char("Basic eA==")
 /// ```
-fn has_control_char(value: &str) -> bool {
-    value
-        .bytes()
-        .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+pub(super) fn has_control_char(value: &str) -> bool {
+    value.chars().any(char::is_control)
 }
 
-/// Report whether a request header name or value contains CR, LF, or NUL.
+/// Report whether a request header name or value contains a control character.
 ///
 /// # Parameters
 ///
@@ -182,4 +180,30 @@ pub(super) fn request_has_control_header(headers: &[(String, String)]) -> bool {
     headers
         .iter()
         .any(|(name, value)| has_control_char(name) || has_control_char(value))
+}
+
+/// Report whether the request line contains a control character.
+///
+/// # Parameters
+///
+/// * `method` - Request method token.
+/// * `uri` - Request target.
+/// * `version` - HTTP version token.
+///
+/// # Returns
+///
+/// Returns `true` when the method, URI, or version must be rejected instead of
+/// forwarded.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```text
+/// request_has_control_line("GET", "http://example.com/\0", "HTTP/1.1")
+/// ```
+pub(super) fn request_has_control_line(method: &str, uri: &str, version: &str) -> bool {
+    has_control_char(method) || has_control_char(uri) || has_control_char(version)
 }

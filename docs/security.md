@@ -38,9 +38,17 @@ on networks where that trust decision is acceptable.
 ## HTTP forwarding
 
 Absolute-form schemes are matched without regard to ASCII case.
+A method, request-target, version, header name, or header value that
+contains a control character is rejected with 400. An origin response
+that contains a control character is not forwarded.
 `Content-Length` and chunked bodies are capped at 64 MiB, one chunk
 is capped at 1 MiB, and chunked trailers are capped at 64 KiB.
 When `--idle-timeout` is set, a stalled body copy is closed.
+
+## Daemon log and pid files
+
+`--log-file` and `--pid-file` refuse a symlink or another non-regular
+path. The parent does not follow those links.
 
 ## Daemon status files
 

@@ -84,7 +84,9 @@ pub async fn serve(
             return Ok(());
         }
     };
-    if chain::request_has_control_header(&request.headers) {
+    if chain::request_has_control_line(&request.method, &request.uri, &request.version)
+        || chain::request_has_control_header(&request.headers)
+    {
         crate::access::record(peer, protocol, None, "bad-request");
         with_timeout(
             connector.connect_timeout(),

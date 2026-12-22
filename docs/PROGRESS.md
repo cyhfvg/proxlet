@@ -141,7 +141,7 @@ Last updated: 2026-12-22
 - A non-loopback listener without authentication or `--allow-ip` prints a warning. Without TLS files, mixed accepts only HTTP and SOCKS5. An unsupported upstream scheme lists the allowed values. An HTTPS upstream handshake failure mentions `--proxy-ca`. An SSH private key is opened at startup.
 - Absolute-form path and query are forwarded unchanged. Scheme and authority are still the only parts used to dial.
 - A non-CONNECT request through an HTTP upstream is forwarded as absolute-form and then closed. It is not wrapped in CONNECT. Client CONNECT and an HTTPS upstream still use CONNECT.
-- A header name or value containing CR, LF, or NUL is rejected with 400 and the connection is closed. It is not rewritten or forwarded.
+- A method, request-target, version, header name, or header value containing a control character is rejected with 400 and the connection is closed. It is not rewritten or forwarded. An origin response that contains a control character is not written back to the client.
 - SSH upstream mode accepts server host keys directly and does not read or
   write `known_hosts`.
 - fakehttp mode uses an HTTP/1.1-looking handshake followed by a proxlet-specific
@@ -180,4 +180,5 @@ Last updated: 2026-12-22
   removes that directory when daemon startup returns.
 - `--mcp` rejects a header line longer than 8 KiB and a body larger than
   1 MiB.
+- `--log-file` and `--pid-file` refuse a symlink and do not follow it.
 - Crate version is 0.3.1.

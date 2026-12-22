@@ -162,3 +162,38 @@ fn log_file_requires_daemon() {
     assert!(stderr.to_ascii_lowercase().contains("daemon"), "{stderr:?}");
     assert!(!Path::new("proxlet.log").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn daemon_pid_and_log_files_refuse_to_follow_a_symlink() {
+    let port = free_port();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_victim = dir.path().join("pid-victim.txt");
+    let log_victim = dir.path().join("log-victim.txt");
+    let pid_path = dir.path().join("proxlet.pid");
+    let log_path = dir.path().join("proxlet.log");
+    std::fs::write(&pid_victim, "ORIGINAL-PID\n").expect("pid victim");
+    std::fs::write(&log_victim, "ORIGINAL-LOG\n").expect("log victim");
+    std::os::unix::fs::symlink(&pid_victim, &pid_path).expect("pid symlink");
+    std::os::unix::fs::symlink(&log_victim, &log_path).expect("log symlink");
+
+    let port_text = port.to_string();
+    let (_, stderr) = run_failing(&[
+        "--daemon",
+        "--lport",
+        &port_text,
+        "--pid-file",
+        pid_path.to_str().expect("utf8"),
+        "--log-file",
+        log_path.to_str().expect("utf8"),
+    ]);
+    assert!(stderr.contains("not a regular file"), "{stderr:?}");
+    assert_eq!(
+        std::fs::read_to_string(&pid_victim).expect("pid victim read"),
+        "ORIGINAL-PID\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log_victim).expect("log victim read"),
+        "ORIGINAL-LOG\n"
+    );
+}
