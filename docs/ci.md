@@ -34,6 +34,13 @@ macOS cannot link `x86_64-pc-windows-msvc`. `scripts/release_build.sh --platform
 Gitea loops need `GITEA_URL`, `GITEA_USER`, and `GITEA_TOKEN`. The token stays
 in the environment. Do not put it in a remote URL or in this repository.
 
+The Windows workflow builds without requiring `sccache`. If the runner has
+`sccache` on `PATH`, the job prints its stats. A missing wrapper does not fail
+Clippy or the release build.
+
+The Gitea wait loops keep an empty in-progress `conclusion` as its own field.
+A missing conclusion does not shift the run URL into the phase column.
+
 The snapshot branch and the cache directory are still shared by every process
 of that platform (`~/.cache/proxlet-win-ci`, `~/.cache/proxlet-linux-ci`).
 Parallel loops against the same branch can overwrite each other's git snapshot.

@@ -190,3 +190,6 @@ Last updated: 2026-12-23
 - Crate version is 0.3.2.
 - CI and release scripts load `scripts/ci.env` and write one log file per
   process. An existing log path is not truncated. See [ci.md](ci.md).
+- The Windows Gitea workflow no longer requires `sccache`. The Linux and
+  Windows wait loops keep an empty in-progress conclusion from shifting the
+  parsed run fields.
