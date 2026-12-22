@@ -175,7 +175,7 @@ Last updated: 2026-12-22
 - Daemon startup deletes the temporary status file after the parent reads it.
 - A group- or world-readable TLS private key prints a startup warning.
 - `--idle-timeout` also closes a stalled HTTP request or response body copy.
-- Daemon status files are created exclusively with mode 0600 and do not
-  follow a symlink.
+- Daemon status files live in a private mode 0700 directory, are created
+  exclusively with mode 0600, and do not follow a symlink.
 - `--mcp` rejects a header line longer than 8 KiB and a body larger than
   1 MiB.

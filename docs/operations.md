@@ -23,9 +23,11 @@ are then aborted. `kill <PID>` is enough for a normal stop.
 
 ## Daemon status files
 
-The parent reads `proxlet-daemon-<pid>.status` from the temp directory and
-deletes it after the child reports ready or fails. The child creates that
-file exclusively with mode 0600 and refuses to follow a symlink.
+The parent creates a private mode 0700 directory in the temp directory and
+passes the status file path to the child. The child creates that file
+exclusively with mode 0600 and refuses to follow a symlink. The parent
+accepts only a regular file owned by the same user, then deletes the file
+and directory after the child reports ready or fails.
 
 ## MCP
 

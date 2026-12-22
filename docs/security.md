@@ -44,9 +44,10 @@ When `--idle-timeout` is set, a stalled body copy is closed.
 
 ## Daemon status files
 
-The daemon child writes `proxlet-daemon-<pid>.status` in the temp
-directory with exclusive create and mode 0600. A symlink or other
-non-regular file at that path is refused.
+The parent creates a private mode 0700 directory in the temp directory
+and passes the status path to the child. The child writes that file with
+exclusive create and mode 0600. A symlink, a file owned by another user,
+or a group-readable file is refused.
 
 ## MCP
 
