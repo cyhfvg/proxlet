@@ -185,3 +185,54 @@ async fn forwards_many_small_chunks_without_nesting_unread() {
     proxy_task.await.expect("proxy task").expect("proxy result");
     assert!(response.ends_with(b"\r\n\r\nOK"), "{response:?}");
 }
+
+#[tokio::test]
+async fn head_response_keeps_a_content_length_above_the_body_cap() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+    let origin_addr = origin.local_addr().expect("origin address");
+    let origin_task = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.expect("origin accept");
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0_u8; 1];
+            stream.read_exact(&mut byte).await.expect("origin request");
+            header.push(byte[0]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n")
+            .await
+            .expect("origin response");
+    });
+    let (mut caller, proxy_client) = tokio::io::duplex(4096);
+    let connector = Arc::new(Connector::new(None, None).expect("connector"));
+    let proxy_task = tokio::spawn(async move {
+        proxlet::http::serve(
+            Box::new(proxy_client),
+            &[],
+            connector,
+            None,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            "http",
+        )
+        .await
+    });
+    caller
+        .write_all(
+            format!("HEAD http://{origin_addr}/big HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .expect("proxy request");
+    caller.shutdown().await.expect("request shutdown");
+    let mut response = Vec::new();
+    caller
+        .read_to_end(&mut response)
+        .await
+        .expect("proxy response");
+    origin_task.await.expect("origin task");
+    proxy_task.await.expect("proxy task").expect("proxy result");
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+    assert!(text.contains("Content-Length: 67108865\r\n"), "{text}");
+    assert!(!text.contains("502"), "{text}");
+}

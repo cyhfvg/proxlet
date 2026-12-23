@@ -168,15 +168,22 @@ async fn exchange_after_expect(
         }
         break response;
     };
-    let response_framing = framing::body_framing(&response.headers)?;
+    let has_body = response.has_body(request.method);
+    let response_framing = if has_body {
+        Some(framing::body_framing(&response.headers)?)
+    } else {
+        None
+    };
+    // Mark the client response as started before the write so a partial
+    // header cannot be followed by a second 502 status.
+    *wrote_response = true;
     with_timeout(
         timeout,
         "origin response write",
         client.write_all(&response.connection_close_header()),
     )
     .await?;
-    *wrote_response = true;
-    if response.has_body(request.method) {
+    if let Some(response_framing) = response_framing {
         match response_framing {
             BodyFraming::Chunked | BodyFraming::Length(_) => {
                 forward_framed_body(remote, client, &response.headers, idle).await?;
