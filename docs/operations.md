@@ -20,7 +20,7 @@ Last updated: 2026-12-23
   than `chunked` are rejected with 400 before dialing.
 - An origin 1xx, 204, or 205 response is forwarded without a body.
   The proxy does not wait for the origin to close, and it omits
-  `Content-Length` on those statuses.
+  `Content-Length` and `Transfer-Encoding` on those statuses.
 
 ## Shutdown
 

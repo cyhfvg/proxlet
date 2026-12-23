@@ -22,7 +22,7 @@ proxy endpoint and optionally routing traffic through an upstream proxy.
 - Relays tunnel bytes with tokio's default 8 KiB buffers. A 256 KiB bidirectional loopback benchmark did not show a clear gain from larger buffers.
 - Answers HTTP/1.1 `Expect: 100-continue` with `100 Continue` before reading the body. Any other `Expect` value is rejected with 417. An origin `101` response is forwarded as the final status.
 - Rejects conflicting `Content-Length` values and a `Transfer-Encoding` other than `chunked` with 400 before dialing. An origin that closes without a response gets 502.
-- Forwards origin 1xx, 204, and 205 responses without a body and without `Content-Length`. A keep-alive origin cannot stall the client after `205 Reset Content`.
+- Forwards origin 1xx, 204, and 205 responses without a body and without `Content-Length` or `Transfer-Encoding`. A keep-alive origin cannot stall the client after `205 Reset Content`.
 - Ships as a single executable for easy deployment.
 
 ## Installation

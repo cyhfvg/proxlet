@@ -180,7 +180,7 @@ async fn exchange_after_expect(
     with_timeout(
         timeout,
         "origin response write",
-        client.write_all(&response.connection_close_header()),
+        client.write_all(&response.connection_close_header(has_body)),
     )
     .await?;
     if let Some(response_framing) = response_framing {
@@ -429,12 +429,13 @@ impl Response {
     /// # Parameters
     ///
     /// * `self` - Parsed origin response.
+    /// * `has_body` - Whether the proxy will copy a message body after this header.
     ///
     /// # Returns
     ///
     /// Returns header bytes with hop-by-hop fields removed and `Connection: close`.
-    /// `Content-Length` is omitted for 1xx, 204, and 205 responses, which must
-    /// not carry a body.
+    /// A bodyless response also drops `Transfer-Encoding`. `Content-Length` is
+    /// omitted for 1xx, 204, and 205.
     ///
     /// # Errors
     ///
@@ -443,20 +444,24 @@ impl Response {
     /// # Examples
     ///
     /// ```ignore
-    /// client.write_all(&response.connection_close_header()).await?;
+    /// client.write_all(&response.connection_close_header(false)).await?;
     /// ```
-    fn connection_close_header(&self) -> Vec<u8> {
+    fn connection_close_header(&self, has_body: bool) -> Vec<u8> {
         let mut rewritten = format!("{}\r\n", self.status_line);
-        if forbids_content_length(self.status) {
-            let headers: Vec<(String, String)> = self
+        let drop_length = forbids_content_length(self.status);
+        if has_body && !drop_length {
+            append_forwarded_headers(&mut rewritten, &self.headers, None);
+        } else {
+            let headers: Vec<_> = self
                 .headers
                 .iter()
-                .filter(|(name, _)| !name.eq_ignore_ascii_case("Content-Length"))
+                .filter(|(name, _)| {
+                    (has_body || !name.eq_ignore_ascii_case("Transfer-Encoding"))
+                        && (!drop_length || !name.eq_ignore_ascii_case("Content-Length"))
+                })
                 .cloned()
                 .collect();
             append_forwarded_headers(&mut rewritten, &headers, None);
-        } else {
-            append_forwarded_headers(&mut rewritten, &self.headers, None);
         }
         rewritten.into_bytes()
     }

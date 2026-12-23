@@ -21,7 +21,7 @@
 - 隧道转发使用 tokio 默认的 8 KiB 缓冲区. 每方向 256 KiB 的 loopback 测量没有显示更大缓冲区有明确收益。
 - HTTP/1.1 请求带 `Expect: 100-continue` 时, 先回 `100 Continue` 再读正文. 其他 `Expect` 值回 417. 源站的 `101` 作为最终响应转发.
 - 冲突的 `Content-Length` 以及不是 `chunked` 的 `Transfer-Encoding` 会在拨号前返回 400. 源站未返回响应就关闭时回 502.
-- 源站 1xx、204 和 205 响应不带正文转发, 并去掉 `Content-Length`. 源站在 `205 Reset Content` 之后保持连接时, 客户端不会一直等待.
+- 源站 1xx、204 和 205 响应不带正文转发, 并去掉 `Content-Length` 和 `Transfer-Encoding`. 源站在 `205 Reset Content` 之后保持连接时, 客户端不会一直等待.
 - 以单个可执行文件发布，便于部署。
 
 ## 安装
