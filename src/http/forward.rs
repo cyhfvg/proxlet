@@ -180,7 +180,7 @@ async fn exchange_after_expect(
     with_timeout(
         timeout,
         "origin response write",
-        client.write_all(&response.connection_close_header()),
+        client.write_all(&response.connection_close_header(has_body)),
     )
     .await?;
     if let Some(response_framing) = response_framing {
@@ -429,10 +429,13 @@ impl Response {
     /// # Parameters
     ///
     /// * `self` - Parsed origin response.
+    /// * `has_body` - Whether the proxy will copy a message body after this header.
     ///
     /// # Returns
     ///
     /// Returns header bytes with hop-by-hop fields removed and `Connection: close`.
+    /// A bodyless response also drops `Transfer-Encoding`. `Content-Length` is
+    /// omitted for 1xx, 204, and 205.
     ///
     /// # Errors
     ///
@@ -441,11 +444,25 @@ impl Response {
     /// # Examples
     ///
     /// ```ignore
-    /// client.write_all(&response.connection_close_header()).await?;
+    /// client.write_all(&response.connection_close_header(false)).await?;
     /// ```
-    fn connection_close_header(&self) -> Vec<u8> {
+    fn connection_close_header(&self, has_body: bool) -> Vec<u8> {
         let mut rewritten = format!("{}\r\n", self.status_line);
-        append_forwarded_headers(&mut rewritten, &self.headers, None);
+        let drop_length = forbids_content_length(self.status);
+        if has_body && !drop_length {
+            append_forwarded_headers(&mut rewritten, &self.headers, None);
+        } else {
+            let headers: Vec<_> = self
+                .headers
+                .iter()
+                .filter(|(name, _)| {
+                    (has_body || !name.eq_ignore_ascii_case("Transfer-Encoding"))
+                        && (!drop_length || !name.eq_ignore_ascii_case("Content-Length"))
+                })
+                .cloned()
+                .collect();
+            append_forwarded_headers(&mut rewritten, &headers, None);
+        }
         rewritten.into_bytes()
     }
 
@@ -458,7 +475,7 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// Returns `false` for `HEAD`, 1xx, 204, and 304 responses.
+    /// Returns `false` for `HEAD`, 1xx, 204, 205, and 304 responses.
     ///
     /// # Errors
     ///
@@ -473,8 +490,33 @@ impl Response {
         if method.eq_ignore_ascii_case("HEAD") {
             return false;
         }
-        !matches!(self.status, 100..=199 | 204 | 304)
+        !matches!(self.status, 100..=199 | 204 | 205 | 304)
     }
+}
+
+/// Report whether a response status must not carry `Content-Length`.
+///
+/// # Parameters
+///
+/// * `status` - Origin status code.
+///
+/// # Returns
+///
+/// Returns `true` for 1xx, 204, and 205. `HEAD` and 304 may still carry
+/// `Content-Length` for the representation they describe.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```ignore
+/// assert!(forbids_content_length(205));
+/// assert!(!forbids_content_length(304));
+/// ```
+fn forbids_content_length(status: u16) -> bool {
+    matches!(status, 100..=199 | 204 | 205)
 }
 
 /// Collect header names named by `Connection` or `Proxy-Connection`.

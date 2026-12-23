@@ -203,7 +203,11 @@ Last updated: 2026-12-23
   `PROXLET_PROXY`.
 - fakehttp chunk parsing reads size lines in blocks instead of one byte
   at a time.
-- Crate version is 0.3.3.
+- An origin 1xx, 204, or 205 response is forwarded without a body.
+  `Content-Length` and `Transfer-Encoding` are omitted on those
+  statuses. A keep-alive origin can no longer stall the client after
+  `205 Reset Content`.
+- Crate version is 0.3.4.
 - CI and release scripts load `scripts/ci.env` and write one log file per
   process. An existing log path is not truncated. See [ci.md](ci.md).
 - The Windows Gitea workflow no longer requires `sccache`. The Linux and
