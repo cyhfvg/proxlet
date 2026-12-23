@@ -433,6 +433,8 @@ impl Response {
     /// # Returns
     ///
     /// Returns header bytes with hop-by-hop fields removed and `Connection: close`.
+    /// `Content-Length` is omitted for 1xx, 204, and 205 responses, which must
+    /// not carry a body.
     ///
     /// # Errors
     ///
@@ -445,7 +447,17 @@ impl Response {
     /// ```
     fn connection_close_header(&self) -> Vec<u8> {
         let mut rewritten = format!("{}\r\n", self.status_line);
-        append_forwarded_headers(&mut rewritten, &self.headers, None);
+        if forbids_content_length(self.status) {
+            let headers: Vec<(String, String)> = self
+                .headers
+                .iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("Content-Length"))
+                .cloned()
+                .collect();
+            append_forwarded_headers(&mut rewritten, &headers, None);
+        } else {
+            append_forwarded_headers(&mut rewritten, &self.headers, None);
+        }
         rewritten.into_bytes()
     }
 
@@ -458,7 +470,7 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// Returns `false` for `HEAD`, 1xx, 204, and 304 responses.
+    /// Returns `false` for `HEAD`, 1xx, 204, 205, and 304 responses.
     ///
     /// # Errors
     ///
@@ -473,8 +485,33 @@ impl Response {
         if method.eq_ignore_ascii_case("HEAD") {
             return false;
         }
-        !matches!(self.status, 100..=199 | 204 | 304)
+        !matches!(self.status, 100..=199 | 204 | 205 | 304)
     }
+}
+
+/// Report whether a response status must not carry `Content-Length`.
+///
+/// # Parameters
+///
+/// * `status` - Origin status code.
+///
+/// # Returns
+///
+/// Returns `true` for 1xx, 204, and 205. `HEAD` and 304 may still carry
+/// `Content-Length` for the representation they describe.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```ignore
+/// assert!(forbids_content_length(205));
+/// assert!(!forbids_content_length(304));
+/// ```
+fn forbids_content_length(status: u16) -> bool {
+    matches!(status, 100..=199 | 204 | 205)
 }
 
 /// Collect header names named by `Connection` or `Proxy-Connection`.

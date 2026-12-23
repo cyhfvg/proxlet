@@ -56,7 +56,10 @@ An HTTP/1.1 request with `Expect: 100-continue` receives `100 Continue`
 before the body is read. Any other `Expect` value is rejected with 417
 before the origin is dialed. Origin `100`, `102`, and `103` responses
 are skipped, up to 8 interim responses. `101 Switching Protocols` is
-forwarded as the final response.
+forwarded as the final response. A 1xx, 204, or 205 response is treated
+as having no body, so the proxy does not wait for origin close or for
+`Content-Length` bytes. `Content-Length` is omitted from those forwarded
+responses. 304 may still carry `Content-Length`.
 
 ## Daemon log and pid files
 

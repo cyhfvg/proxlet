@@ -18,6 +18,9 @@ Last updated: 2026-12-23
   `100 Continue` before the proxy reads the request body.
 - Conflicting `Content-Length` values and a `Transfer-Encoding` other
   than `chunked` are rejected with 400 before dialing.
+- An origin 1xx, 204, or 205 response is forwarded without a body.
+  The proxy does not wait for the origin to close, and it omits
+  `Content-Length` on those statuses.
 
 ## Shutdown
 
