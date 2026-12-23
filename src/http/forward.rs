@@ -8,10 +8,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::connector::{BoxStream, with_timeout};
 
+use super::framing::{self, BodyFraming, MAX_BODY_BYTES};
 use super::{MAX_HEADER_SIZE, read_header};
 
-/// Largest request or response body accepted by the one-shot forwarder.
-const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest accepted HTTP chunk payload.
 const MAX_CHUNK_BYTES: u64 = 1024 * 1024;
 /// Largest accepted chunked trailer block.
@@ -98,6 +97,54 @@ pub(super) async fn exchange(
             bail!("unsupported HTTP Expect");
         }
     }
+    let mut wrote_response = false;
+    let result =
+        exchange_after_expect(client, remote, request, timeout, idle, &mut wrote_response).await;
+    if result.is_err() && !wrote_response {
+        let _ = with_timeout(
+            timeout,
+            "502 response",
+            crate::camouflage::write_proxy_status(client, "502 Bad Gateway"),
+        )
+        .await;
+    }
+    result
+}
+
+/// Forward the request body and origin response after `Expect` is handled.
+///
+/// # Parameters
+///
+/// * `client` - Proxy client.
+/// * `remote` - Origin connection.
+/// * `request` - Method, version, original headers, and rewritten header.
+/// * `timeout` - Deadline for header writes and origin header reads.
+/// * `idle` - Idle deadline for body copies.
+/// * `wrote_response` - Set once a final response or error status is written
+///   to the client.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after the origin response is written to the client.
+///
+/// # Errors
+///
+/// Returns an error when framing, body forwarding, or the origin response fails.
+///
+/// # Examples
+///
+/// ```ignore
+/// exchange_after_expect(&mut client, &mut remote, &request, timeout, idle, &mut wrote).await?;
+/// ```
+async fn exchange_after_expect(
+    client: &mut BoxStream,
+    remote: &mut BoxStream,
+    request: &ForwardedRequest<'_>,
+    timeout: Duration,
+    idle: Option<Duration>,
+    wrote_response: &mut bool,
+) -> Result<()> {
+    framing::body_framing(request.headers)?;
     with_timeout(timeout, "origin request header", async {
         remote.write_all(request.origin_header).await?;
         Ok::<(), std::io::Error>(())
@@ -121,17 +168,29 @@ pub(super) async fn exchange(
         }
         break response;
     };
+    let has_body = response.has_body(request.method);
+    let response_framing = if has_body {
+        Some(framing::body_framing(&response.headers)?)
+    } else {
+        None
+    };
+    // Mark the client response as started before the write so a partial
+    // header cannot be followed by a second 502 status.
+    *wrote_response = true;
     with_timeout(
         timeout,
         "origin response write",
         client.write_all(&response.connection_close_header()),
     )
     .await?;
-    if response.has_body(request.method) {
-        if body_is_framed(&response.headers) {
-            forward_framed_body(remote, client, &response.headers, idle).await?;
-        } else {
-            copy_until_eof_limited(remote, client, MAX_BODY_BYTES, idle).await?;
+    if let Some(response_framing) = response_framing {
+        match response_framing {
+            BodyFraming::Chunked | BodyFraming::Length(_) => {
+                forward_framed_body(remote, client, &response.headers, idle).await?;
+            }
+            BodyFraming::Unframed => {
+                copy_until_eof_limited(remote, client, MAX_BODY_BYTES, idle).await?;
+            }
         }
     }
     Ok(())
@@ -274,8 +333,9 @@ pub(super) fn append_forwarded_headers(
     headers: &[(String, String)],
     host: Option<&str>,
 ) {
-    let chunked = is_chunked(headers);
+    let chunked = framing::uses_chunked(headers);
     let connection_names = connection_option_names(headers);
+    let mut wrote_length = false;
     if let Some(host) = host {
         out.push_str("Host: ");
         out.push_str(host);
@@ -284,6 +344,12 @@ pub(super) fn append_forwarded_headers(
     for (name, value) in headers {
         if should_strip(name, &connection_names, chunked, host.is_some()) {
             continue;
+        }
+        if name.eq_ignore_ascii_case("Content-Length") {
+            if wrote_length {
+                continue;
+            }
+            wrote_length = true;
         }
         out.push_str(name);
         out.push_str(": ");
@@ -496,101 +562,6 @@ fn should_strip(
         .any(|token| name.eq_ignore_ascii_case(token))
 }
 
-/// Report whether `Transfer-Encoding` contains `chunked`.
-///
-/// # Parameters
-///
-/// * `headers` - Header pairs to scan.
-///
-/// # Returns
-///
-/// Returns `true` when any `Transfer-Encoding` value includes a `chunked` token.
-///
-/// # Errors
-///
-/// This function does not return errors.
-///
-/// # Examples
-///
-/// ```ignore
-/// let chunked = is_chunked(&headers);
-/// ```
-fn is_chunked(headers: &[(String, String)]) -> bool {
-    headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("Transfer-Encoding")
-            && value
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-    })
-}
-
-/// Report whether the body length is explicit.
-///
-/// # Parameters
-///
-/// * `headers` - Header pairs to scan.
-///
-/// # Returns
-///
-/// Returns `true` for chunked bodies or a `Content-Length` header.
-///
-/// # Errors
-///
-/// This function does not return errors.
-///
-/// # Examples
-///
-/// ```ignore
-/// if body_is_framed(&headers) { /* copy a framed body */ }
-/// ```
-fn body_is_framed(headers: &[(String, String)]) -> bool {
-    is_chunked(headers)
-        || headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
-}
-
-/// Parse a single `Content-Length` value.
-///
-/// # Parameters
-///
-/// * `headers` - Header pairs to scan.
-///
-/// # Returns
-///
-/// Returns the length when present.
-///
-/// # Errors
-///
-/// Returns an error when a value is not an integer or repeated values disagree.
-///
-/// # Examples
-///
-/// ```ignore
-/// let length = content_length(&headers)?;
-/// ```
-fn content_length(headers: &[(String, String)]) -> Result<Option<u64>> {
-    let mut found = None;
-    for (name, value) in headers {
-        if !name.eq_ignore_ascii_case("Content-Length") {
-            continue;
-        }
-        let parsed = value
-            .parse::<u64>()
-            .map_err(|_| anyhow::anyhow!("invalid Content-Length"))?;
-        if parsed > MAX_BODY_BYTES {
-            bail!("HTTP message body exceeds {MAX_BODY_BYTES} bytes");
-        }
-        if let Some(previous) = found
-            && previous != parsed
-        {
-            bail!("conflicting Content-Length");
-        }
-        found = Some(parsed);
-    }
-    Ok(found)
-}
-
 /// Copy a framed body without reading the next message.
 ///
 /// # Parameters
@@ -620,13 +591,11 @@ async fn forward_framed_body(
     headers: &[(String, String)],
     idle: Option<Duration>,
 ) -> Result<()> {
-    if is_chunked(headers) {
-        return forward_chunked_body(from, to, idle).await;
+    match framing::body_framing(headers)? {
+        BodyFraming::Chunked => forward_chunked_body(from, to, idle).await,
+        BodyFraming::Length(len) => copy_exact(from, to, len, idle).await,
+        BodyFraming::Unframed => Ok(()),
     }
-    if let Some(len) = content_length(headers)? {
-        copy_exact(from, to, len, idle).await?;
-    }
-    Ok(())
 }
 
 /// Copy until EOF, rejecting a body larger than `limit`.
@@ -806,6 +775,7 @@ async fn read_crlf_line(stream: &mut BoxStream, idle: Option<Duration>) -> Resul
     // 块读多出来的是 chunk data, 必须交还, 否则后面的 read_exact 会丢字节.
     // 每一次成功读到的字节都会重新开始 idle, 慢但还在传输的行不会被整行超时关掉.
     let mut buf = Vec::new();
+    let mut scan_from = 0;
     loop {
         let mut chunk = [0_u8; 1024];
         let read = with_idle(idle, "HTTP line", stream.read(&mut chunk)).await?;
@@ -813,8 +783,11 @@ async fn read_crlf_line(stream: &mut BoxStream, idle: Option<Duration>) -> Resul
             bail!("HTTP line ended early");
         }
         buf.extend_from_slice(&chunk[..read]);
-        if let Some(end) = buf.windows(2).position(|window| window == b"\r\n") {
-            let line_end = end + 2;
+        if let Some(end) = buf[scan_from..]
+            .windows(2)
+            .position(|window| window == b"\r\n")
+        {
+            let line_end = scan_from + end + 2;
             if line_end > MAX_HEADER_SIZE {
                 bail!("HTTP line exceeds {MAX_HEADER_SIZE} bytes");
             }
@@ -822,6 +795,7 @@ async fn read_crlf_line(stream: &mut BoxStream, idle: Option<Duration>) -> Resul
             crate::bufio::unread(stream, &tail);
             return Ok(buf);
         }
+        scan_from = buf.len().saturating_sub(1);
         if buf.len() > MAX_HEADER_SIZE {
             bail!("HTTP line exceeds {MAX_HEADER_SIZE} bytes");
         }

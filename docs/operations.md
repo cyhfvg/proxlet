@@ -16,6 +16,8 @@ Last updated: 2026-12-23
 - `--connect-timeout <SECS>` still bounds DNS, dials, and handshakes only.
 - An HTTP/1.1 client that sends `Expect: 100-continue` receives
   `100 Continue` before the proxy reads the request body.
+- Conflicting `Content-Length` values and a `Transfer-Encoding` other
+  than `chunked` are rejected with 400 before dialing.
 
 ## Shutdown
 

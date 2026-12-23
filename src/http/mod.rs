@@ -3,6 +3,7 @@
 
 mod chain;
 mod forward;
+mod framing;
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -38,7 +39,9 @@ pub(super) const MAX_HEADER_SIZE: usize = 64 * 1024;
 /// target connection, header rewriting, relay, or the closing shutdown fails.
 /// A non-CONNECT `https://` absolute-form request is rejected before dialing.
 /// An HTTP/1.1 `Expect` value other than `100-continue` is rejected with 417
-/// before dialing.
+/// before dialing. Conflicting `Content-Length` values and a
+/// `Transfer-Encoding` other than `chunked` are rejected with 400 before
+/// dialing.
 ///
 /// # Examples
 ///
@@ -165,6 +168,18 @@ pub async fn serve(
         }
     };
     let logged = target.authority();
+    if !request.method.eq_ignore_ascii_case("CONNECT")
+        && let Err(error) = framing::body_framing(&request.headers)
+    {
+        crate::access::record(peer, protocol, Some(&logged), "bad-request");
+        with_timeout(
+            connector.connect_timeout(),
+            "400 response",
+            camouflage::write_proxy_status(&mut client, "400 Bad Request"),
+        )
+        .await?;
+        return Err(error);
+    }
     if !request.method.eq_ignore_ascii_case("CONNECT")
         && chain::try_forward(&mut client, &request, &target, &connector, peer, protocol).await?
     {

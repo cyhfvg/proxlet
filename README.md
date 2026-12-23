@@ -16,11 +16,12 @@ proxy endpoint and optionally routing traffic through an upstream proxy.
 - Keeps accepting after transient listener errors instead of exiting.
 - Bounds DNS, TCP dials, and handshakes with `--connect-timeout` (default 10 seconds). A slow address does not use the whole timeout before the next address is dialed; the next one starts after 250ms, or sooner if the current attempt fails.
 - Caps concurrent clients with `--max-connections` (default 1024). `--idle-timeout` can close a silent tunnel or a stalled HTTP body copy; the default `0` leaves them unbounded. A slow write on one side does not pause reverse traffic.
-- Stops accepting on SIGINT or SIGTERM and drains in-flight connections.
+- Stops accepting on SIGINT, and SIGTERM on Unix, and drains in-flight connections.
 - Serves an MCP stdio interface with `--mcp`.
 - Enables `TCP_NODELAY` on accepted client sockets and outbound TCP connections.
 - Relays tunnel bytes with tokio's default 8 KiB buffers. A 256 KiB bidirectional loopback benchmark did not show a clear gain from larger buffers.
 - Answers HTTP/1.1 `Expect: 100-continue` with `100 Continue` before reading the body. Any other `Expect` value is rejected with 417. An origin `101` response is forwarded as the final status.
+- Rejects conflicting `Content-Length` values and a `Transfer-Encoding` other than `chunked` with 400 before dialing. An origin that closes without a response gets 502.
 - Ships as a single executable for easy deployment.
 
 ## Installation
@@ -345,7 +346,7 @@ Stop-Process -Id <PID> -Force
 | `--tls-key <FILE>` | Private key file for HTTPS mode |
 
 Run `proxlet --help` for the complete command-line reference. `proxlet --version`
-prints the crate version. This tree is 0.3.2.
+prints the crate version. This tree is 0.3.3.
 
 See [docs/README.md](docs/README.md) for the documentation index.
 

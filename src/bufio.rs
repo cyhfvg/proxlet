@@ -4,6 +4,7 @@
 //! not be consumed early. These helpers read in blocks, then put bytes after
 //! the marker back onto the same [`BoxStream`].
 
+use std::any::Any;
 use std::io::{Cursor, ErrorKind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -97,8 +98,14 @@ pub(crate) fn unread(stream: &mut BoxStream, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
+    // Keep one pushback layer. Nested wrappers overflow the stack after a
+    // chunked body with tens of thousands of unread tails.
+    let any: &mut dyn Any = &mut **stream;
+    if let Some(prefixed) = any.downcast_mut::<Prefixed>() {
+        prefixed.prepend(bytes);
+        return;
+    }
     // Cursor 同时实现 AsyncRead 和 AsyncWrite, 才能在替换期间占住 BoxStream.
-    // 后续 unread 会再包一层, 所以最新前缀先被读到.
     let inner = std::mem::replace(stream, Box::new(Cursor::new(Vec::new())));
     *stream = Box::new(Prefixed {
         prefix: Cursor::new(bytes.to_vec()),
@@ -144,6 +151,37 @@ fn find_marker_from(buf: &[u8], marker: &[u8], from: usize) -> Option<usize> {
 struct Prefixed {
     prefix: Cursor<Vec<u8>>,
     inner: BoxStream,
+}
+
+impl Prefixed {
+    /// Put `bytes` in front of any prefix that has not been read yet.
+    ///
+    /// # Parameters
+    ///
+    /// * `self` - Existing pushback stream.
+    /// * `bytes` - Bytes that the next read must yield first.
+    ///
+    /// # Returns
+    ///
+    /// This function does not return a value.
+    ///
+    /// # Errors
+    ///
+    /// This function does not return errors.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// prefixed.prepend(b"tail");
+    /// ```
+    fn prepend(&mut self, bytes: &[u8]) {
+        let start = self.prefix.position() as usize;
+        let remaining = self.prefix.get_ref()[start..].to_vec();
+        let mut combined = Vec::with_capacity(bytes.len() + remaining.len());
+        combined.extend_from_slice(bytes);
+        combined.extend_from_slice(&remaining);
+        self.prefix = Cursor::new(combined);
+    }
 }
 
 impl AsyncRead for Prefixed {
@@ -311,5 +349,24 @@ mod tests {
             .await
             .expect_err("past limit");
         assert!(error.to_string().contains("exceeds"));
+    }
+
+    #[tokio::test]
+    async fn repeated_unread_keeps_one_pushback_layer() {
+        let (client, mut server) = tokio::io::duplex(64);
+        server.write_all(b"END").await.unwrap();
+        drop(server);
+        let mut stream: BoxStream = Box::new(client);
+        for _ in 0..50_000 {
+            unread(&mut stream, b"A");
+        }
+        let mut first = [0_u8; 4];
+        stream.read_exact(&mut first).await.expect("prefix");
+        assert_eq!(&first, b"AAAA");
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.expect("rest");
+        assert_eq!(rest.len(), 50_000 - 4 + 3);
+        assert!(rest.starts_with(b"A"));
+        assert!(rest.ends_with(b"END"));
     }
 }

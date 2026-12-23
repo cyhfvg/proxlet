@@ -1,6 +1,6 @@
 # MCP interface
 
-Last updated: 2026-12-22
+Last updated: 2026-12-23
 
 Start the stdio server with:
 
@@ -17,6 +17,6 @@ longer than 8 KiB or a body larger than 1 MiB is rejected.
 | --- | --- |
 | `proxlet_version` | Return the crate version |
 | `proxlet_describe` | List listener options, including `--max-connections`, `--idle-timeout`, and `--mcp` |
-| `proxlet_validate` | Parse a CLI argument list without starting a listener. The result omits secret values |
+| `proxlet_validate` | Parse a CLI argument list and check secret sources without starting a listener. `--user` without a password source, and `--type https` without TLS files, are rejected. The result omits secret values |
 
 `proxlet_validate` takes `{ "args": ["--type", "mixed", "--max-connections", "8"] }`.
