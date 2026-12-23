@@ -35,6 +35,9 @@ struct ChunkedBodyStream {
     shutdown_chunk_queued: bool,
     /// Write bytes already queued but not yet reported as consumed.
     write_inflight: Option<usize>,
+    /// Bytes already read from `inner` and not yet consumed by chunk parsing.
+    read_ahead: Vec<u8>,
+    read_ahead_start: usize,
 }
 
 impl ChunkedBodyStream {
@@ -46,7 +49,52 @@ impl ChunkedBodyStream {
             write_out_start: 0,
             shutdown_chunk_queued: false,
             write_inflight: None,
+            read_ahead: Vec::with_capacity(READ_CHUNK_SIZE),
+            read_ahead_start: 0,
         }
+    }
+
+    /// Return how many read-ahead bytes are still unread.
+    ///
+    /// # Parameters
+    ///
+    /// * `self` - Chunked stream.
+    ///
+    /// # Returns
+    ///
+    /// Returns the unread read-ahead length.
+    ///
+    /// # Errors
+    ///
+    /// This function does not return errors.
+    fn pending_read_ahead(&self) -> usize {
+        self.read_ahead.len() - self.read_ahead_start
+    }
+
+    /// Consume up to `max` read-ahead bytes.
+    ///
+    /// # Parameters
+    ///
+    /// * `self` - Chunked stream.
+    /// * `max` - Maximum bytes to take.
+    ///
+    /// # Returns
+    ///
+    /// Returns the consumed bytes.
+    ///
+    /// # Errors
+    ///
+    /// This function does not return errors.
+    fn take_read_ahead(&mut self, max: usize) -> Vec<u8> {
+        let available = self.pending_read_ahead().min(max);
+        let start = self.read_ahead_start;
+        let taken = self.read_ahead[start..start + available].to_vec();
+        self.read_ahead_start += available;
+        if self.read_ahead_start >= self.read_ahead.len() {
+            self.read_ahead.clear();
+            self.read_ahead_start = 0;
+        }
+        taken
     }
 
     fn pending_write_out(&self) -> usize {
@@ -128,13 +176,48 @@ impl ChunkedBodyStream {
         context: &mut Context<'_>,
         description: &'static str,
     ) -> Poll<io::Result<u8>> {
-        let mut byte = [0_u8; 1];
-        let mut read_buffer = ReadBuf::new(&mut byte);
+        if self.pending_read_ahead() == 0 {
+            match self.poll_fill_read_ahead(context, description) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(self.take_read_ahead(1)[0]))
+    }
+
+    /// Fill `read_ahead` from the inner stream.
+    ///
+    /// # Parameters
+    ///
+    /// * `self` - Chunked stream with an empty read-ahead buffer.
+    /// * `context` - Async task context.
+    /// * `description` - EOF error text when the inner stream ends.
+    ///
+    /// # Returns
+    ///
+    /// Returns ready after at least one byte is buffered.
+    ///
+    /// # Errors
+    ///
+    /// Returns inner-stream errors, or unexpected EOF with `description`.
+    fn poll_fill_read_ahead(
+        &mut self,
+        context: &mut Context<'_>,
+        description: &'static str,
+    ) -> Poll<io::Result<()>> {
+        let mut scratch = [0_u8; READ_CHUNK_SIZE];
+        let mut read_buffer = ReadBuf::new(&mut scratch);
         match Pin::new(&mut self.inner).poll_read(context, &mut read_buffer) {
             Poll::Ready(Ok(())) if read_buffer.filled().is_empty() => Poll::Ready(Err(
                 io::Error::new(io::ErrorKind::UnexpectedEof, description),
             )),
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(byte[0])),
+            Poll::Ready(Ok(())) => {
+                self.read_ahead.clear();
+                self.read_ahead_start = 0;
+                self.read_ahead.extend_from_slice(read_buffer.filled());
+                Poll::Ready(Ok(()))
+            }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Pending => Poll::Pending,
         }
@@ -240,6 +323,19 @@ impl AsyncRead for ChunkedBodyStream {
                         return Poll::Ready(Ok(()));
                     }
 
+                    if self.pending_read_ahead() > 0 {
+                        let take = remaining
+                            .min(buffer.remaining())
+                            .min(self.pending_read_ahead());
+                        let chunk = self.take_read_ahead(take);
+                        remaining -= chunk.len();
+                        buffer.put_slice(&chunk);
+                        self.read_state = ReadState::Data(remaining);
+                        if buffer.filled().len() > filled_before {
+                            return Poll::Ready(Ok(()));
+                        }
+                        continue;
+                    }
                     let mut scratch = [0_u8; READ_CHUNK_SIZE];
                     let count = remaining.min(buffer.remaining()).min(scratch.len());
                     let mut read_buffer = ReadBuf::new(&mut scratch[..count]);

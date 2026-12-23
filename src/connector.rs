@@ -3,6 +3,7 @@
 //! The connector hides direct TCP dialing, HTTP/HTTPS CONNECT, SOCKS5,
 //! fakehttp, and SSH upstream setup behind one async `connect` operation.
 
+use std::any::Any;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -35,9 +36,9 @@ use upstream::{SshAuthenticationMethod, Upstream, add_ca_certificates, parse_ups
 pub use relay::{relay, relay_with_idle};
 
 /// Async stream requirements shared by all proxlet transport implementations.
-pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send + Any {}
 
-impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send + Any {}
 
 /// Boxed async stream used when the concrete transport type is selected at runtime.
 pub type BoxStream = Box<dyn AsyncStream>;

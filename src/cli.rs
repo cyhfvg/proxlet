@@ -628,7 +628,7 @@ impl Cli {
         {
             return Ok(());
         }
-        bail!("--proxy-ca requires --proxy")
+        bail!("--proxy-ca requires --proxy, --proxy-file, or PROXLET_PROXY")
     }
 
     /// Names of flags whose values are still visible in process arguments.

@@ -187,7 +187,23 @@ Last updated: 2026-12-23
 - Origin `100`, `102`, and `103` responses are skipped. `101 Switching
   Protocols` is forwarded as the final response. More than 8 interim
   informational responses fail the exchange.
-- Crate version is 0.3.2.
+- Repeated HTTP unread tails stay on one pushback layer, so a chunked
+  body with tens of thousands of small chunks no longer overflows the
+  worker stack.
+- Conflicting `Content-Length` values and a `Transfer-Encoding` other
+  than `chunked` are rejected with 400 before dialing. Identical
+  repeated `Content-Length` values are forwarded once.
+- An origin that closes without a response returns 502 when the client
+  has not yet received a final status.
+- A SOCKS listener answers an unsupported version with `0x05 0xFF`.
+- `proxlet_validate` checks the same local secret and HTTPS listener
+  requirements as startup, and reports `auth` only when a password
+  source is present.
+- `--proxy-ca` without an upstream names `--proxy`, `--proxy-file`, and
+  `PROXLET_PROXY`.
+- fakehttp chunk parsing reads size lines in blocks instead of one byte
+  at a time.
+- Crate version is 0.3.3.
 - CI and release scripts load `scripts/ci.env` and write one log file per
   process. An existing log path is not truncated. See [ci.md](ci.md).
 - The Windows Gitea workflow no longer requires `sccache`. The Linux and

@@ -2,7 +2,8 @@
 //!
 //! `--mcp` speaks JSON-RPC 2.0 with Content-Length framing on stdin/stdout.
 //! Tools report the crate version, describe listener options, and validate a
-//! CLI argument list without starting a proxy.
+//! CLI argument list without starting a proxy. Validation also checks secret
+//! sources and HTTPS listener files.
 
 use std::io::{self, BufRead, Write};
 
@@ -334,6 +335,23 @@ fn validate_args(arguments: &Value) -> std::result::Result<String, String> {
     if cli.daemon {
         return Err("--daemon is not valid for proxlet_validate".to_owned());
     }
+    if cli.proxy_type == crate::ProxyType::Https && cli.tls_cert.is_none() {
+        return Err("--type https requires --tls-cert and --tls-key".to_owned());
+    }
+    cli.check_secret_sources()
+        .map_err(|error| error.to_string())?;
+    let password = cli.resolved_password().map_err(|error| error.to_string())?;
+    match (cli.username.as_ref(), password.as_ref()) {
+        (Some(_), None) => {
+            return Err("--user requires --auth, --auth-file, or PROXLET_AUTH".to_owned());
+        }
+        (None, Some(_)) => return Err("a password source requires --user".to_owned()),
+        _ => {}
+    }
+    let upstream = cli
+        .resolved_upstream()
+        .map_err(|error| error.to_string())?
+        .is_some();
     Ok(format!(
         "type={} lhost={} lport={} connect_timeout={} max_connections={} idle_timeout={} auth={} upstream={} tls={}",
         cli.proxy_type,
@@ -342,8 +360,8 @@ fn validate_args(arguments: &Value) -> std::result::Result<String, String> {
         cli.connect_timeout,
         cli.max_connections,
         cli.idle_timeout,
-        cli.username.is_some(),
-        cli.proxy.is_some() || cli.proxy_file.is_some(),
+        cli.username.is_some() && password.is_some(),
+        upstream,
         cli.tls_cert.is_some()
     ))
 }
@@ -377,6 +395,24 @@ mod tests {
         assert!(text.contains("auth=true"), "{text}");
         assert!(!text.contains("s3cret-mcp"), "{text}");
         assert!(!text.contains("alice"), "{text}");
+    }
+
+    #[test]
+    fn validate_rejects_user_without_a_password_source() {
+        let error = validate_args(&json!({ "args": ["--user", "alice"] })).expect_err("auth");
+        assert!(
+            error.contains("--user requires --auth, --auth-file, or PROXLET_AUTH"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_https_without_tls_files() {
+        let error = validate_args(&json!({ "args": ["--type", "https"] })).expect_err("tls");
+        assert!(
+            error.contains("--type https requires --tls-cert and --tls-key"),
+            "{error}"
+        );
     }
 
     #[test]

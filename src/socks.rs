@@ -46,6 +46,7 @@ pub async fn serve(
             None => read_u8(&mut client).await?,
         };
         if version != 0x05 {
+            client.write_all(&[0x05, 0xff]).await?;
             bail!("unsupported SOCKS version");
         }
         authenticate(&mut client, auth).await?;

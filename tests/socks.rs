@@ -180,3 +180,31 @@ async fn connection_refused_reply_is_connection_refused() {
     assert_eq!(reply[1], 0x05);
     proxy_task.await.expect("join").expect_err("refused");
 }
+
+#[tokio::test]
+async fn rejects_unsupported_socks_version_with_no_acceptable_method() {
+    let (mut caller, proxy_client) = tokio::io::duplex(64);
+    let connector = Arc::new(Connector::new(None, None).expect("connector"));
+    let proxy_task = tokio::spawn(async move {
+        proxlet::socks::serve(
+            Box::new(proxy_client),
+            None,
+            connector,
+            None,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            "socks5",
+        )
+        .await
+    });
+    caller
+        .write_all(&[0x04, 0x01, 0x00, 0x50, 127, 0, 0, 1, 0x00])
+        .await
+        .expect("socks4 hello");
+    let mut reply = [0_u8; 2];
+    caller.read_exact(&mut reply).await.expect("method reply");
+    assert_eq!(reply, [0x05, 0xff]);
+    proxy_task
+        .await
+        .expect("join")
+        .expect_err("unsupported version");
+}

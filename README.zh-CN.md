@@ -15,11 +15,12 @@
 - 监听遇到瞬时错误时继续接受连接, 不会因此退出。
 - 拨号和握手使用 `--connect-timeout` 限制时间, 默认 10 秒. 某个地址拨号很慢时不会占满整个超时才尝试下一个: 下一个地址在 250 毫秒后开始, 当前尝试失败则立刻开始.
 - 用 `--max-connections` 限制并发客户端, 默认 1024. `--idle-timeout` 可在隧道空闲或 HTTP 正文拷贝停滞时关闭连接, 默认 `0` 表示不限制. 一侧写入变慢时, 反向流量仍会继续转发.
-- 收到 SIGINT 或 SIGTERM 后停止接受新连接, 并排空进行中的连接.
+- 收到 SIGINT 后停止接受新连接; Unix 上也会处理 SIGTERM. 然后排空进行中的连接.
 - `--mcp` 在标准输入输出上提供 MCP 接口.
 - 接受的客户端套接字和向外拨号的 TCP 连接都会启用 `TCP_NODELAY`。
 - 隧道转发使用 tokio 默认的 8 KiB 缓冲区. 每方向 256 KiB 的 loopback 测量没有显示更大缓冲区有明确收益。
 - HTTP/1.1 请求带 `Expect: 100-continue` 时, 先回 `100 Continue` 再读正文. 其他 `Expect` 值回 417. 源站的 `101` 作为最终响应转发.
+- 冲突的 `Content-Length` 以及不是 `chunked` 的 `Transfer-Encoding` 会在拨号前返回 400. 源站未返回响应就关闭时回 502.
 - 以单个可执行文件发布，便于部署。
 
 ## 安装
@@ -290,7 +291,7 @@ Stop-Process -Id <PID> -Force
 | `--tls-cert <FILE>` | HTTPS 模式使用的证书文件 |
 | `--tls-key <FILE>` | HTTPS 模式使用的私钥文件 |
 
-运行 `proxlet --help` 可查看完整的命令行帮助。`proxlet --version` 打印版本号。当前版本是 0.3.2。
+运行 `proxlet --help` 可查看完整的命令行帮助。`proxlet --version` 打印版本号。当前版本是 0.3.3。
 
 文档索引见 [docs/README.md](docs/README.md)。
 
