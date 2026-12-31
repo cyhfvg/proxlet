@@ -222,8 +222,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// Returns `true` when `Content-Length` is greater than zero. A chunked
-    /// tunnel body is expected and does not count.
+    /// Returns `true` when `Content-Length` is present and is not a valid
+    /// zero. An invalid length also returns `true` so the handshake fails.
+    /// A chunked tunnel body is expected and does not count.
     ///
     /// # Errors
     ///
@@ -231,7 +232,7 @@ impl Response {
     pub(super) fn has_body(&self) -> bool {
         self.headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("Content-Length")
-                && crate::connector::parse_digit_u64(value.trim()).is_ok_and(|length| length > 0)
+                && crate::connector::parse_digit_u64(value.trim()).ok() != Some(0)
         })
     }
 
@@ -446,6 +447,10 @@ mod tests {
         let with_body =
             Response::parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n").expect("response");
         assert!(with_body.has_body());
+
+        let plus =
+            Response::parse(b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n").expect("response");
+        assert!(plus.has_body());
     }
 
     #[test]
