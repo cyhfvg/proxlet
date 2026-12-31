@@ -22,6 +22,7 @@ proxy endpoint and optionally routing traffic through an upstream proxy.
 - Relays tunnel bytes with tokio's default 8 KiB buffers. A 256 KiB bidirectional loopback benchmark did not show a clear gain from larger buffers.
 - Answers HTTP/1.1 `Expect: 100-continue` with `100 Continue` before reading the body. Any other `Expect` value is rejected with 417. An origin `101` response is forwarded as the final status.
 - Rejects conflicting `Content-Length` values and a `Transfer-Encoding` other than `chunked` with 400 before dialing. An origin that closes without a response gets 502.
+- Dials IPv6 destinations from absolute-form URLs and from `--proxy` URLs, and accepts `--lhost [::1]`. `Content-Length`, chunk sizes, ports, and status codes must be digits; a leading `+` is rejected.
 - Forwards origin 1xx, 204, and 205 responses without a body and without `Content-Length` or `Transfer-Encoding`. A keep-alive origin cannot stall the client after `205 Reset Content`.
 - Ships as a single executable for easy deployment.
 
@@ -81,9 +82,11 @@ proxlet --type fakehttp
 Available types are `http`, `https`, `socks5`, `socks5h`, `mixed`, and
 `fakehttp`. The default is `http`. `socks5` and `socks5h` listeners behave the
 same. Remote DNS follows the upstream URL, not `--type`. `--lhost` binds the
-first resolved address and prints any unused results. An IPv6 authority must
-be bracketed; an unbracketed address is rejected instead of using the default
-port.
+first resolved address and prints any unused results. `--lhost` accepts an
+IPv6 address with or without brackets. An IPv6 CONNECT or absolute-form
+authority must be bracketed; an unbracketed address is rejected instead of
+using the default port. HTTP absolute-form requests and `--proxy` URLs can
+name an IPv6 host such as `http://[::1]:8080`.
 HTTP forward-proxy requests are forwarded once and then closed. Path and query
 are copied unchanged. A method, request-target, version, header name, or
 header value containing a control character is rejected with 400 and the
@@ -347,7 +350,7 @@ Stop-Process -Id <PID> -Force
 | `--tls-key <FILE>` | Private key file for HTTPS mode |
 
 Run `proxlet --help` for the complete command-line reference. `proxlet --version`
-prints the crate version. This tree is 0.3.4.
+prints the crate version. This tree is 0.3.5.
 
 See [docs/README.md](docs/README.md) for the documentation index.
 

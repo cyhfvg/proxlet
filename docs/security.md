@@ -1,6 +1,6 @@
 # Security notes
 
-Last updated: 2026-12-23
+Last updated: 2026-12-31
 
 ## Listener exposure
 
@@ -47,10 +47,11 @@ value is not forwarded.
 is capped at 1 MiB, and chunked trailers are capped at 64 KiB.
 Conflicting `Content-Length` values, an invalid `Content-Length`, and a
 `Transfer-Encoding` other than `chunked` are rejected with 400 before
-the origin is dialed. Identical repeated `Content-Length` values are
-forwarded once. An origin that closes without a response, or that sends
-invalid response framing, yields 502 when the client has not yet
-received a final status.
+the origin is dialed. `Content-Length` and chunk sizes must be ASCII
+digits; a leading `+` is invalid. Status codes must be three digits.
+Identical repeated `Content-Length` values are forwarded once. An origin
+that closes without a response, or that sends invalid response framing,
+yields 502 when the client has not yet received a final status.
 When `--idle-timeout` is set, a stalled body copy is closed.
 An HTTP/1.1 request with `Expect: 100-continue` receives `100 Continue`
 before the body is read. Any other `Expect` value is rejected with 417

@@ -400,8 +400,8 @@ impl Response {
         let status = status_line
             .split_whitespace()
             .nth(1)
-            .and_then(|code| code.parse::<u16>().ok())
-            .ok_or_else(|| anyhow::anyhow!("invalid HTTP status line"))?;
+            .ok_or_else(|| anyhow::anyhow!("invalid HTTP status line"))
+            .and_then(crate::connector::parse_status_code)?;
         let mut headers = Vec::new();
         for line in lines {
             let (name, value) = line
@@ -759,8 +759,7 @@ async fn forward_chunked_body(
         write_all_idle(to, &line, idle).await?;
         let size_text = std::str::from_utf8(&line)?;
         let size_text = size_text.trim().split(';').next().unwrap_or("").trim();
-        let size = u64::from_str_radix(size_text, 16)
-            .map_err(|_| anyhow::anyhow!("invalid HTTP chunk size"))?;
+        let size = framing::parse_chunk_size(size_text)?;
         if size > MAX_CHUNK_BYTES {
             bail!("HTTP chunk exceeds {MAX_CHUNK_BYTES} bytes");
         }

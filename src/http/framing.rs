@@ -122,8 +122,7 @@ pub(super) fn content_length(headers: &[(String, String)]) -> Result<Option<u64>
         if !name.eq_ignore_ascii_case("Content-Length") {
             continue;
         }
-        let parsed = value
-            .parse::<u64>()
+        let parsed = crate::connector::parse_digit_u64(value)
             .map_err(|_| anyhow::anyhow!("invalid Content-Length"))?;
         if parsed > MAX_BODY_BYTES {
             bail!("HTTP message body exceeds {MAX_BODY_BYTES} bytes");
@@ -142,6 +141,33 @@ pub(super) fn content_length(headers: &[(String, String)]) -> Result<Option<u64>
 enum TransferCoding {
     None,
     Chunked,
+}
+
+/// Parse an HTTP chunk size that contains only ASCII hex digits.
+///
+/// # Parameters
+///
+/// * `value` - Chunk-size text without extensions.
+///
+/// # Returns
+///
+/// Returns the chunk payload length.
+///
+/// # Errors
+///
+/// Returns an error when `value` is empty, contains a non-hex digit such as
+/// `+`, or does not fit in [`u64`].
+///
+/// # Examples
+///
+/// ```ignore
+/// assert_eq!(parse_chunk_size("a")?, 10);
+/// ```
+pub(super) fn parse_chunk_size(value: &str) -> Result<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid HTTP chunk size");
+    }
+    u64::from_str_radix(value, 16).map_err(|_| anyhow::anyhow!("invalid HTTP chunk size"))
 }
 
 /// Collect `Transfer-Encoding` tokens and accept only a single `chunked`.
@@ -228,5 +254,19 @@ mod tests {
             body_framing(&headers).expect("chunked"),
             BodyFraming::Chunked
         );
+    }
+
+    #[test]
+    fn rejects_content_length_with_a_leading_plus() {
+        let headers = [("Content-Length".to_owned(), "+5".to_owned())];
+        let error = body_framing(&headers).expect_err("plus");
+        assert!(error.to_string().contains("invalid Content-Length"));
+    }
+
+    #[test]
+    fn rejects_chunk_size_with_a_leading_plus() {
+        let error = parse_chunk_size("+1").expect_err("plus");
+        assert!(error.to_string().contains("invalid HTTP chunk size"));
+        assert_eq!(parse_chunk_size("a").expect("hex"), 10);
     }
 }

@@ -183,7 +183,8 @@ pub fn canonical_client_ip(ip: IpAddr) -> IpAddr {
 ///
 /// # Parameters
 ///
-/// * `host` - Listen host from `--lhost`.
+/// * `host` - Listen host from `--lhost`. A bracketed IPv6 literal such as
+///   `[::1]` is accepted.
 /// * `port` - Listen port from `--lport`.
 /// * `timeout` - Deadline for the DNS lookup.
 ///
@@ -207,10 +208,11 @@ pub(crate) async fn resolve_listen_address(
     port: u16,
     timeout: std::time::Duration,
 ) -> Result<SocketAddr> {
+    let lookup_host = crate::connector::canonical_host(host);
     let addresses = crate::connector::with_timeout(
         timeout,
         "listen DNS lookup",
-        tokio::net::lookup_host((host, port)),
+        tokio::net::lookup_host((lookup_host.as_ref(), port)),
     )
     .await
     .with_context(|| format!("could not resolve listen host {host}"))?;
@@ -289,5 +291,16 @@ mod tests {
         assert_eq!(chosen, first);
         assert_eq!(unused, vec![second.to_string()]);
         assert!(choose_listen_address(std::iter::empty()).is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_listen_address_accepts_a_bracketed_ipv6_host() {
+        let listen = resolve_listen_address("[::1]", 0, std::time::Duration::from_secs(2))
+            .await
+            .expect("bracketed ipv6");
+        assert_eq!(
+            listen.ip(),
+            std::net::IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1])
+        );
     }
 }

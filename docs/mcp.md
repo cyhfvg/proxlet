@@ -1,6 +1,6 @@
 # MCP interface
 
-Last updated: 2026-12-23
+Last updated: 2026-12-31
 
 Start the stdio server with:
 
@@ -9,7 +9,8 @@ proxlet --mcp
 ```
 
 The transport is JSON-RPC 2.0 with `Content-Length` framing. A header line
-longer than 8 KiB or a body larger than 1 MiB is rejected.
+longer than 8 KiB or a body larger than 1 MiB is rejected. `Content-Length`
+must be ASCII digits; a leading `+` is rejected.
 
 ## Tools
 

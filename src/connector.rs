@@ -57,7 +57,8 @@ impl Target {
     ///
     /// # Parameters
     ///
-    /// * `host` - Hostname or IP address.
+    /// * `host` - Hostname or IP address. A bracketed IPv6 literal such as
+    ///   `[::1]` is stored without brackets.
     /// * `port` - TCP port.
     ///
     /// # Returns
@@ -67,9 +68,16 @@ impl Target {
     /// # Errors
     ///
     /// This function does not return errors.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let target = Target::new("[::1]", 443);
+    /// assert_eq!(target.host, "::1");
+    /// ```
     pub fn new(host: impl Into<String>, port: u16) -> Self {
         Self {
-            host: host.into(),
+            host: canonical_host(&host.into()).into_owned(),
             port,
         }
     }
@@ -432,6 +440,125 @@ impl Connector {
     }
 }
 
+/// Strip brackets from an IPv6 literal so DNS and socket APIs can use it.
+///
+/// # Parameters
+///
+/// * `host` - Hostname, IPv4 address, IPv6 address, or bracketed IPv6 literal.
+///
+/// # Returns
+///
+/// Returns the inner IPv6 text when `host` is a bracketed IPv6 address.
+/// Other values are returned unchanged.
+///
+/// # Errors
+///
+/// This function does not return errors.
+///
+/// # Examples
+///
+/// ```ignore
+/// assert_eq!(canonical_host("[::1]"), "::1");
+/// assert_eq!(canonical_host("example.com"), "example.com");
+/// ```
+pub(crate) fn canonical_host(host: &str) -> std::borrow::Cow<'_, str> {
+    let Some(inner) = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    else {
+        return std::borrow::Cow::Borrowed(host);
+    };
+    if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+        std::borrow::Cow::Owned(inner.to_owned())
+    } else {
+        std::borrow::Cow::Borrowed(host)
+    }
+}
+
+/// Parse a TCP port that contains only ASCII digits.
+///
+/// # Parameters
+///
+/// * `value` - Port text from an authority or URL.
+///
+/// # Returns
+///
+/// Returns the port number.
+///
+/// # Errors
+///
+/// Returns an error when `value` is empty, contains a non-digit, or does not
+/// fit in [`u16`].
+///
+/// # Examples
+///
+/// ```ignore
+/// assert_eq!(parse_port("443")?, 443);
+/// ```
+pub(crate) fn parse_port(value: &str) -> Result<u16> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("invalid port");
+    }
+    value.parse().map_err(|_| anyhow::anyhow!("invalid port"))
+}
+
+/// Parse an HTTP status code that is exactly three ASCII digits.
+///
+/// # Parameters
+///
+/// * `value` - Status-code field from an HTTP status line.
+///
+/// # Returns
+///
+/// Returns the numeric status code.
+///
+/// # Errors
+///
+/// Returns an error when `value` is not three ASCII digits.
+///
+/// # Examples
+///
+/// ```ignore
+/// assert_eq!(parse_status_code("200")?, 200);
+/// ```
+pub(crate) fn parse_status_code(value: &str) -> Result<u16> {
+    if value.len() != 3 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("invalid HTTP status code");
+    }
+    value
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid HTTP status code"))
+}
+
+/// Parse a decimal integer that contains only ASCII digits.
+///
+/// # Parameters
+///
+/// * `value` - Text that must be one or more ASCII digits.
+///
+/// # Returns
+///
+/// Returns the parsed integer.
+///
+/// # Errors
+///
+/// Returns an error when `value` is empty, contains a non-digit such as `+`,
+/// or does not fit in [`u64`].
+///
+/// # Examples
+///
+/// ```ignore
+/// assert_eq!(parse_digit_u64("5")?, 5);
+/// ```
+pub(crate) fn parse_digit_u64(value: &str) -> Result<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("invalid decimal integer");
+    }
+    value
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid decimal integer"))
+}
+
 /// Default deadline for one DNS lookup, one TCP address, or one handshake phase.
 pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -786,6 +913,24 @@ mod tests {
             stagger_families(vec![v6, v6_next, v4]),
             vec![v6, v4, v6_next]
         );
+    }
+
+    #[test]
+    fn canonical_host_strips_ipv6_brackets() {
+        assert_eq!(canonical_host("[::1]"), "::1");
+        assert_eq!(canonical_host("::1"), "::1");
+        assert_eq!(canonical_host("example.com"), "example.com");
+        assert_eq!(Target::new("[::1]", 443).host, "::1");
+        assert_eq!(Target::new("[::1]", 443).authority(), "[::1]:443");
+    }
+
+    #[test]
+    fn parse_port_and_status_reject_a_leading_plus() {
+        assert_eq!(parse_port("443").expect("port"), 443);
+        assert!(parse_port("+80").is_err());
+        assert_eq!(parse_status_code("200").expect("status"), 200);
+        assert!(parse_status_code("+200").is_err());
+        assert!(parse_status_code("20").is_err());
     }
 
     #[tokio::test]
