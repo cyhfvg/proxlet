@@ -1,6 +1,6 @@
 # proxlet Implementation Progress
 
-Last updated: 2026-12-23
+Last updated: 2026-12-31
 
 ## Implemented
 
@@ -60,8 +60,9 @@ Last updated: 2026-12-23
   success and failure.
 - Added live encrypted fakehttp upstream integration coverage.
 - HTTP and fakehttp listeners now answer origin-form scanner probes such as
-  nmap `GET /` with a generic nginx 404, and replace `502 Bad Gateway` with a
-  503 page so version detection does not classify the port as `http-proxy`.
+  nmap `GET /` with a generic nginx 404. A fakehttp target dial failure still
+  returns a camouflage 503 page. An identified HTTP proxy request returns
+  `502 Bad Gateway` for an upstream failure.
 - HTTP forward-proxy requests are forwarded once and then closed. `Host` is
   rewritten to the target authority, hop-by-hop headers are not forwarded, and
   a later request on the same client connection is not copied to the first
@@ -207,7 +208,12 @@ Last updated: 2026-12-23
   `Content-Length` and `Transfer-Encoding` are omitted on those
   statuses. A keep-alive origin can no longer stall the client after
   `205 Reset Content`.
-- Crate version is 0.3.4.
+- Bracketed IPv6 hosts from URL `host_str` values and `--lhost [::1]` are
+  stored and resolved without brackets, so HTTP absolute-form IPv6
+  destinations and IPv6 `--proxy` URLs can be dialed.
+- `Content-Length`, chunk sizes, authority ports, and HTTP status codes
+  accept only ASCII digits. A leading `+` is rejected.
+- Crate version is 0.3.5.
 - CI and release scripts load `scripts/ci.env` and write one log file per
   process. An existing log path is not truncated. See [ci.md](ci.md).
 - The Windows Gitea workflow no longer requires `sccache`. The Linux and

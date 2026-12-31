@@ -310,10 +310,7 @@ fn http_status_code(status: &str) -> Result<u16> {
     if !version.starts_with("HTTP/") {
         bail!("upstream HTTP proxy returned a malformed status line");
     }
-    parts
-        .next()
-        .unwrap_or_default()
-        .parse()
+    crate::connector::parse_status_code(parts.next().unwrap_or_default())
         .map_err(|_| anyhow::anyhow!("upstream HTTP proxy returned a malformed status line"))
 }
 
@@ -345,7 +342,8 @@ fn connect_response_has_body(header: &str) -> bool {
         if name.eq_ignore_ascii_case("Transfer-Encoding") {
             return true;
         }
-        name.eq_ignore_ascii_case("Content-Length") && value.trim().parse::<u64>().ok() != Some(0)
+        name.eq_ignore_ascii_case("Content-Length")
+            && crate::connector::parse_digit_u64(value.trim()).ok() != Some(0)
     })
 }
 

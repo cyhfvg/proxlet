@@ -21,6 +21,7 @@
 - 隧道转发使用 tokio 默认的 8 KiB 缓冲区. 每方向 256 KiB 的 loopback 测量没有显示更大缓冲区有明确收益。
 - HTTP/1.1 请求带 `Expect: 100-continue` 时, 先回 `100 Continue` 再读正文. 其他 `Expect` 值回 417. 源站的 `101` 作为最终响应转发.
 - 冲突的 `Content-Length` 以及不是 `chunked` 的 `Transfer-Encoding` 会在拨号前返回 400. 源站未返回响应就关闭时回 502.
+- 绝对形式 URL 和 `--proxy` URL 里的 IPv6 主机会去掉方括号再拨号, `--lhost [::1]` 可以监听. `Content-Length`、chunk 大小、端口和状态码必须是数字, 前导 `+` 会被拒绝.
 - 源站 1xx、204 和 205 响应不带正文转发, 并去掉 `Content-Length` 和 `Transfer-Encoding`. 源站在 `205 Reset Content` 之后保持连接时, 客户端不会一直等待.
 - 以单个可执行文件发布，便于部署。
 
@@ -75,7 +76,7 @@ proxlet --type fakehttp
 ```
 
 可选类型包括 `http`、`https`、`socks5`、`socks5h`、`mixed` 和 `fakehttp`，
-默认值为 `http`。`socks5` 和 `socks5h` 监听端行为相同。远程 DNS 只由上游 URL 决定，不由 `--type` 决定。`--lhost` 只绑定解析出的第一个地址，其余地址会打印但不会绑定。IPv6 authority 必须加方括号；未加括号时直接拒绝，不会套默认端口。
+默认值为 `http`。`socks5` 和 `socks5h` 监听端行为相同。远程 DNS 只由上游 URL 决定，不由 `--type` 决定。`--lhost` 只绑定解析出的第一个地址，其余地址会打印但不会绑定。`--lhost` 接受带或不带方括号的 IPv6 地址。CONNECT 或 absolute-form 的 IPv6 authority 必须加方括号；未加括号时直接拒绝，不会套默认端口。HTTP absolute-form 请求和 `--proxy` URL 可以写 IPv6 主机，例如 `http://[::1]:8080`。
 
 HTTP 正向代理请求转发一次后关闭连接. path 和 query 原样转发. 方法、请求目标、版本、头名或头值含控制字符时返回 400 并关闭, 不会改写后转发. 头值里的水平制表符允许保留. 源站响应若含控制字符, 且不是原因短语或头值里的水平制表符, 不会写回客户端.
 `Host` 改成目标 authority, hop-by-hop
@@ -292,7 +293,7 @@ Stop-Process -Id <PID> -Force
 | `--tls-cert <FILE>` | HTTPS 模式使用的证书文件 |
 | `--tls-key <FILE>` | HTTPS 模式使用的私钥文件 |
 
-运行 `proxlet --help` 可查看完整的命令行帮助。`proxlet --version` 打印版本号。当前版本是 0.3.4。
+运行 `proxlet --help` 可查看完整的命令行帮助。`proxlet --version` 打印版本号。当前版本是 0.3.5。
 
 文档索引见 [docs/README.md](docs/README.md)。
 

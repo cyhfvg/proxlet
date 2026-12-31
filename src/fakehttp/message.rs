@@ -210,7 +210,7 @@ impl Response {
         let code = parts
             .next()
             .ok_or_else(|| anyhow::anyhow!("fakehttp response status line has no code"))?;
-        code.parse::<u16>()
+        crate::connector::parse_status_code(code)
             .with_context(|| format!("invalid fakehttp response status code: {code}"))
     }
 
@@ -222,8 +222,9 @@ impl Response {
     ///
     /// # Returns
     ///
-    /// Returns `true` when `Content-Length` is greater than zero. A chunked
-    /// tunnel body is expected and does not count.
+    /// Returns `true` when `Content-Length` is present and is not a valid
+    /// zero. An invalid length also returns `true` so the handshake fails.
+    /// A chunked tunnel body is expected and does not count.
     ///
     /// # Errors
     ///
@@ -231,7 +232,7 @@ impl Response {
     pub(super) fn has_body(&self) -> bool {
         self.headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("Content-Length")
-                && value.trim().parse::<usize>().is_ok_and(|length| length > 0)
+                && crate::connector::parse_digit_u64(value.trim()).ok() != Some(0)
         })
     }
 
@@ -334,7 +335,8 @@ fn parse_max_frame_size_header(headers: &[(String, String)]) -> Result<Option<us
 /// Returns an error when `value` is not numeric or is outside the supported
 /// range.
 fn parse_max_frame_size(value: &str) -> Result<usize> {
-    let size = value.parse::<usize>()?;
+    let size = usize::try_from(crate::connector::parse_digit_u64(value)?)
+        .map_err(|_| anyhow::anyhow!("fakehttp max frame size is out of range"))?;
     if !(8 * 1024..=MAX_SUPPORTED_FRAME_SIZE).contains(&size) {
         bail!("fakehttp max frame size is out of range")
     }
@@ -383,13 +385,13 @@ pub(super) fn parse_authority(authority: &str) -> Result<Target> {
         let port = authority
             .get(closing + 1..)
             .and_then(|suffix| suffix.strip_prefix(':'))
-            .ok_or_else(|| anyhow::anyhow!("fakehttp target is missing a port"))?
-            .parse()?;
+            .ok_or_else(|| anyhow::anyhow!("fakehttp target is missing a port"))
+            .and_then(crate::connector::parse_port)?;
         return Ok(Target::new(host, port));
     }
     match authority.rsplit_once(':') {
         Some((host, port)) if !host.is_empty() && !host.contains(':') => {
-            Ok(Target::new(host, port.parse()?))
+            Ok(Target::new(host, crate::connector::parse_port(port)?))
         }
         _ => bail!("fakehttp target must be host:port"),
     }
@@ -445,6 +447,10 @@ mod tests {
         let with_body =
             Response::parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n").expect("response");
         assert!(with_body.has_body());
+
+        let plus =
+            Response::parse(b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n").expect("response");
+        assert!(plus.has_body());
     }
 
     #[test]

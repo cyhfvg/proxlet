@@ -223,11 +223,38 @@ impl ChunkedBodyStream {
         }
     }
 
+    /// Parse a fakehttp chunk-size line that uses only ASCII hex digits.
+    ///
+    /// # Parameters
+    ///
+    /// * `line` - Size line without the trailing CRLF. Chunk extensions after
+    ///   `;` are ignored.
+    ///
+    /// # Returns
+    ///
+    /// Returns the chunk payload length.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the line is not UTF-8, the size is empty or not
+    /// hex digits, or the size exceeds [`MAX_CHUNK_BYTES`].
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let size = ChunkedBodyStream::parse_chunk_size(b"1a")?;
+    /// ```
     fn parse_chunk_size(line: &[u8]) -> io::Result<usize> {
         let text = std::str::from_utf8(line).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "chunk size line is not utf-8")
         })?;
         let size = text.split_once(';').map_or(text, |(size, _)| size).trim();
+        if size.is_empty() || !size.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid chunk size",
+            ));
+        }
         let size = usize::from_str_radix(size, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
         if size > MAX_CHUNK_BYTES {

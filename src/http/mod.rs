@@ -526,13 +526,15 @@ fn parse_authority(authority: &str, default_port: u16) -> Result<Target> {
         let port = authority
             .get(closing + 1..)
             .and_then(|suffix| suffix.strip_prefix(':'))
-            .map(str::parse)
+            .map(crate::connector::parse_port)
             .transpose()?
             .unwrap_or(default_port);
         return Ok(Target::new(host, port));
     }
     match authority.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') => Ok(Target::new(host, port.parse()?)),
+        Some((host, port)) if !host.contains(':') => {
+            Ok(Target::new(host, crate::connector::parse_port(port)?))
+        }
         Some(_) => bail!("unbracketed IPv6 authority"),
         None => Ok(Target::new(authority, default_port)),
     }

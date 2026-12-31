@@ -626,6 +626,9 @@ async fn read_hello_chunk(stream: &mut BoxStream) -> Result<Vec<u8>> {
         .strip_suffix(b"\r\n")
         .ok_or_else(|| anyhow::anyhow!("fakehttp hello chunk size line is missing CRLF"))?;
     let text = std::str::from_utf8(line)?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid fakehttp hello chunk size: {text}");
+    }
     let chunk_size = usize::from_str_radix(text, 16)
         .with_context(|| format!("invalid fakehttp hello chunk size: {text}"))?;
     if !(HELLO_HEADER_SIZE + 1..=HELLO_HEADER_SIZE + MAX_HELLO_PAYLOAD).contains(&chunk_size) {

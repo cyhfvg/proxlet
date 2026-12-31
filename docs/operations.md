@@ -1,6 +1,6 @@
 # Operations
 
-Last updated: 2026-12-23
+Last updated: 2026-12-31
 
 ## Listener limits
 
@@ -17,7 +17,10 @@ Last updated: 2026-12-23
 - An HTTP/1.1 client that sends `Expect: 100-continue` receives
   `100 Continue` before the proxy reads the request body.
 - Conflicting `Content-Length` values and a `Transfer-Encoding` other
-  than `chunked` are rejected with 400 before dialing.
+  than `chunked` are rejected with 400 before dialing. A
+  `Content-Length` or chunk size with a leading `+` is also rejected.
+- `--lhost` accepts an IPv6 address with or without brackets. HTTP
+  absolute-form requests and `--proxy` URLs can name an IPv6 host.
 - An origin 1xx, 204, or 205 response is forwarded without a body.
   The proxy does not wait for the origin to close, and it omits
   `Content-Length` and `Transfer-Encoding` on those statuses.

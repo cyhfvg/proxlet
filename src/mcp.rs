@@ -81,8 +81,9 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>> {
             .map(|(_, value)| value.trim())
         {
             content_length = Some(
-                value
-                    .parse::<usize>()
+                crate::connector::parse_digit_u64(value)
+                    .ok()
+                    .and_then(|length| usize::try_from(length).ok())
                     .context("invalid MCP Content-Length")?,
             );
         }
@@ -425,6 +426,17 @@ mod tests {
         assert_eq!(
             names,
             ["proxlet_version", "proxlet_describe", "proxlet_validate"]
+        );
+    }
+
+    #[test]
+    fn rejects_content_length_with_a_leading_plus() {
+        let input = b"Content-Length: +2\r\n\r\n{}";
+        let mut reader = std::io::Cursor::new(&input[..]);
+        let error = read_frame(&mut reader).expect_err("plus");
+        assert!(
+            error.to_string().contains("invalid MCP Content-Length"),
+            "{error}"
         );
     }
 
